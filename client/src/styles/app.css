@@ -156,7 +156,9 @@ h1 {
   color: var(--text-muted);
 }
 
-.topbar-actions {
+.topbar-actions,
+.topbar-status,
+.topbar-buttons {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -333,6 +335,14 @@ h1 {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
+}
+
+/* Let grid children shrink so wide content (the map) scrolls inside its card */
+.grid-2 > *,
+.grid-equal > *,
+.grid-3 > *,
+.grid-4 > * {
+  min-width: 0;
 }
 
 @media (max-width: 1060px) {
@@ -779,4 +789,109 @@ input[type='range']::-webkit-slider-thumb {
   border-radius: 14px;
   display: grid;
   place-items: center;
+}
+
+/* --- Phone layout --- */
+@media (max-width: 640px) {
+  /* Header: logo + icon buttons on one row, status pills in a swipeable row below */
+  .topbar {
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 10px 14px 12px;
+  }
+  .brand {
+    flex: 1;
+    min-width: 0;
+    gap: 10px;
+  }
+  .brand-logo img {
+    height: 30px;
+  }
+  .brand-logo + div {
+    padding-left: 10px;
+  }
+  .brand-title {
+    font-size: 18px;
+  }
+  .brand-sub,
+  .pill-user,
+  .btn-label {
+    display: none;
+  }
+  .topbar-actions {
+    display: contents;
+  }
+  .topbar-buttons {
+    gap: 8px;
+    flex-wrap: nowrap;
+  }
+  .topbar-buttons .btn-sm {
+    padding: 8px 10px;
+  }
+  .topbar-status {
+    order: 3;
+    width: 100%;
+    flex-wrap: nowrap;
+    gap: 8px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .topbar-status::-webkit-scrollbar,
+  .nav-tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .topbar-status .pill {
+    flex-shrink: 0;
+    font-size: 12px;
+    padding: 5px 10px;
+  }
+
+  /* Tabs: one swipeable row instead of three stacked rows */
+  .nav-bar-wrap {
+    padding: 10px 12px 0;
+  }
+  .nav-tabs {
+    width: 100%;
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 4px;
+  }
+  .nav-tab {
+    flex-shrink: 0;
+    padding: 9px 13px;
+    font-size: 14px;
+  }
+
+  /* Tighter page and card spacing */
+  .container {
+    padding: 12px 12px 40px;
+  }
+  .card {
+    padding: 16px 14px;
+  }
+  .card::before {
+    left: 16px;
+  }
+  .card-title {
+    font-size: 18px;
+  }
+  .auth-logo img {
+    height: 64px;
+  }
+  .auth-shell h1 {
+    font-size: 30px !important;
+  }
+
+  /* Corridor map: keep it readable and let it pan sideways */
+  .map-shell {
+    overflow-x: auto;
+  }
+  .map-svg {
+    min-width: 760px;
+  }
+  .leaflet-box {
+    height: 360px;
+  }
 }

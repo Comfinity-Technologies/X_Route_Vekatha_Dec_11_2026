@@ -204,6 +204,13 @@ export default function App() {
 
   const canAccessApp = Boolean(user?.authenticated && user?.verified);
   const effectiveTab = canAccessApp ? activeTab : 'auth';
+
+  // On phones the tab row scrolls sideways; keep the selected tab in view
+  useEffect(() => {
+    document
+      .querySelector('.nav-tab.active')
+      ?.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' });
+  }, [effectiveTab, canAccessApp]);
   const primaryVehicle = vehicles.find((v) => v.isPrimary) || vehicles[0];
   const overallSafety = primaryVehicle?.safety?.overallLevel || 'green';
   const sosActive = Boolean(sosData?.sosState?.active);
@@ -223,42 +230,46 @@ export default function App() {
         </div>
 
         <div className="topbar-actions">
-          <span className="pill sim">Simulated Demo</span>
+          <div className="topbar-status">
+            <span className="pill sim">Simulated Demo</span>
 
-          <span className={`pill ${connection === 'api' ? 'green' : 'amber'}`}>
-            {connection === 'api' ? <Wifi size={13} /> : <WifiOff size={13} />}
-            {connection === 'api' ? 'API Live' : 'Offline Mode'}
-          </span>
-
-          {canAccessApp && (
-            <span className={`pill ${sosActive ? 'red' : overallSafety}`}>
-              <span className="dot" />
-              {sosActive ? 'SOS Active' : `Safety ${overallSafety.toUpperCase()}`}
+            <span className={`pill ${connection === 'api' ? 'green' : 'amber'}`}>
+              {connection === 'api' ? <Wifi size={13} /> : <WifiOff size={13} />}
+              {connection === 'api' ? 'API Live' : 'Offline Mode'}
             </span>
-          )}
 
-          {canAccessApp && (
-            <span className="pill">
-              🪪 {user.name} • {user.licenceNo}
-            </span>
-          )}
+            {canAccessApp && (
+              <span className={`pill ${sosActive ? 'red' : overallSafety}`}>
+                <span className="dot" />
+                {sosActive ? 'SOS Active' : `Safety ${overallSafety.toUpperCase()}`}
+              </span>
+            )}
 
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setToolsOpen((o) => !o)}
-            title="Demo Controls & Mode"
-          >
-            <Settings2 size={14} />
-            Options
-          </button>
+            {canAccessApp && (
+              <span className="pill pill-user">
+                🪪 {user.name} • {user.licenceNo}
+              </span>
+            )}
+          </div>
 
-          {canAccessApp && (
-            <button type="button" className="btn btn-sm" onClick={handleLogout}>
-              <LogOut size={14} />
-              Logout
+          <div className="topbar-buttons">
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setToolsOpen((o) => !o)}
+              title="Demo Controls & Mode"
+            >
+              <Settings2 size={14} />
+              <span className="btn-label">Options</span>
             </button>
-          )}
+
+            {canAccessApp && (
+              <button type="button" className="btn btn-sm" onClick={handleLogout} title="Logout">
+                <LogOut size={14} />
+                <span className="btn-label">Logout</span>
+              </button>
+            )}
+          </div>
         </div>
       </header>
 
