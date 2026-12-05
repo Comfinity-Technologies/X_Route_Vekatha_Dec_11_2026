@@ -391,7 +391,12 @@ export const iboxApi = {
         }
         if (primary) {
           if (patch.vehicleType && VEHICLE_TYPES[patch.vehicleType]) primary.vehicleType = patch.vehicleType;
-          if (patch.speedKmh !== undefined) primary.speedKmh = clamp(Number(patch.speedKmh) || 0, 0, 120);
+          if (patch.speedKmh !== undefined) {
+            primary.speedKmh = clamp(Number(patch.speedKmh) || 0, 0, 120);
+            // A manual speed change overrides any red-light wait
+            delete primary.waitingAtSignal;
+            delete primary.cruiseKmh;
+          }
           if (patch.seatBelt !== undefined) primary.seatBelt = Boolean(patch.seatBelt);
           if (patch.doorOpen !== undefined) primary.doorOpen = Boolean(patch.doorOpen);
           if (patch.tyrePsi !== undefined) primary.tyrePsi = clamp(Number(patch.tyrePsi) || 0, 10, 45);

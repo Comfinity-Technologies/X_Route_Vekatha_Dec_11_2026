@@ -289,7 +289,12 @@ export function createApp() {
       simState.simPace = body.simPace;
     }
     if (body.vehicleType && VEHICLE_TYPES[body.vehicleType]) primary.vehicleType = body.vehicleType;
-    if (body.speedKmh !== undefined) primary.speedKmh = clamp(Number(body.speedKmh) || 0, 0, 120);
+    if (body.speedKmh !== undefined) {
+      primary.speedKmh = clamp(Number(body.speedKmh) || 0, 0, 120);
+      // A manual speed change overrides any red-light wait
+      delete primary.waitingAtSignal;
+      delete primary.cruiseKmh;
+    }
     if (body.seatBelt !== undefined) primary.seatBelt = Boolean(body.seatBelt);
     if (body.doorOpen !== undefined) primary.doorOpen = Boolean(body.doorOpen);
     if (body.tyrePsi !== undefined) primary.tyrePsi = clamp(Number(body.tyrePsi) || 0, 10, 45);

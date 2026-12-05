@@ -200,10 +200,10 @@ export default function CorridorMap({
     }
 
     if (waypoints.length >= 2) {
-      map.fitBounds(
-        L.latLngBounds(waypoints.map((w) => w.latLng)),
-        { padding: [28, 28] }
-      );
+      // Zoomed out past the route itself so the surrounding area gives context
+      map.fitBounds(L.latLngBounds(waypoints.map((w) => w.latLng)).pad(0.45), {
+        padding: [20, 20],
+      });
     }
   }, [isOnline, activeRoute?.id, waypoints, activeRoute?.from, activeRoute?.to]);
 

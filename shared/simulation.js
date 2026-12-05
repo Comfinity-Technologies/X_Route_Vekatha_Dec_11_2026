@@ -494,6 +494,14 @@ function nowTimeStr() {
 /**
  * Advances moving vehicles along the locked corridor.
  */
+const SIGNAL_STOP_GAP_M = 12; // vehicles wait this far before the junction stop line
+
+function resumeFromSignal(v) {
+  if (!(v.speedKmh > 0)) v.speedKmh = v.cruiseKmh || 30;
+  delete v.waitingAtSignal;
+  delete v.cruiseKmh;
+}
+
 export function advanceSimulationTick(state, deltaSec = 1) {
   const dt = clamp(deltaSec, 0, 5);
   if (dt <= 0) return state;
@@ -502,15 +510,42 @@ export function advanceSimulationTick(state, deltaSec = 1) {
   const routeLenM = activeRoute.totalLengthM || CORRIDOR_INFO.totalLengthM;
   const pace = state.simPace || 'auto';
 
+  const nowMs = Date.now();
+  const ambulancePriority = Boolean(state.adminControls?.ambulancePriorityMode);
+
   for (const v of state.fleet) {
-    if (!v.liveLocation || v.locked || v.speedKmh <= 0) continue;
+    if (!v.liveLocation || v.locked) continue;
 
     const curDistM = v.progress * routeLenM;
     let nearestAheadM = Infinity;
+    let nearestJunction = null;
     for (const j of activeRoute.junctions || []) {
       const d = v.direction >= 0 ? j.distanceM - curDistM : curDistM - j.distanceM;
-      if (d > 0 && d < nearestAheadM) nearestAheadM = d;
+      if (d > 0 && d < nearestAheadM) {
+        nearestAheadM = d;
+        nearestJunction = j;
+      }
     }
+
+    // Waiting at a red/amber signal: hold at 0 km/h until it turns green
+    if (v.waitingAtSignal) {
+      const stillAtStopLine =
+        nearestJunction?.id === v.waitingAtSignal && nearestAheadM <= SIGNAL_STOP_GAP_M + 5;
+      if (
+        !stillAtStopLine ||
+        getSignalState(nearestJunction, nowMs, ambulancePriority).color === 'green'
+      ) {
+        resumeFromSignal(v);
+      } else {
+        if (v.speedKmh > 0) {
+          v.cruiseKmh = v.speedKmh; // driver asked for a new speed; use it once green
+          v.speedKmh = 0;
+        }
+        continue;
+      }
+    }
+
+    if (v.speedKmh <= 0) continue;
 
     const baseMetersPerSec = v.speedKmh / 3.6;
     let metersPerSec = baseMetersPerSec;
@@ -540,7 +575,25 @@ export function advanceSimulationTick(state, deltaSec = 1) {
       }
     }
 
-    const metersMoved = metersPerSec * dt;
+    let metersMoved = metersPerSec * dt;
+
+    // Stop at the stop line if the junction ahead is red or amber (ambulances run through)
+    if (
+      nearestJunction &&
+      !v.isEmergency &&
+      nearestAheadM > SIGNAL_STOP_GAP_M / 2 &&
+      nearestAheadM - metersMoved <= SIGNAL_STOP_GAP_M
+    ) {
+      const sig = getSignalState(nearestJunction, nowMs, ambulancePriority);
+      if (sig.color !== 'green') {
+        metersMoved = Math.max(0, nearestAheadM - SIGNAL_STOP_GAP_M);
+        v.waitingAtSignal = nearestJunction.id;
+        v.cruiseKmh = v.speedKmh;
+        v.speedKmh = 0;
+        if (!v.isPrimary) v.v2vStatus = `Waiting at ${nearestJunction.name} (${sig.color})`;
+      }
+    }
+
     const deltaProgress = metersMoved / routeLenM;
     let nextP = v.progress + deltaProgress * v.direction;
 
