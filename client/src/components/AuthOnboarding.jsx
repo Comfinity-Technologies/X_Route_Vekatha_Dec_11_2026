@@ -80,7 +80,7 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
     <div className="auth-shell fade-in">
       <div style={{ textAlign: 'center', marginBottom: 20 }}>
         <div className="auth-logo">
-          <img src="/logo.png" alt="Exroute Vegatha" />
+          <img src="/logo-dark.png" alt="Exroute Vegatha" />
         </div>
         <span className="pill sim" style={{ marginBottom: 10 }}>
           <Lock size={12} /> Licensed Driver Portal

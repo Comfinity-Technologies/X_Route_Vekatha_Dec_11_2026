@@ -77,7 +77,7 @@ select {
 .brand {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 14px;
 }
 
 .brand-mark {
@@ -94,34 +94,25 @@ select {
   box-shadow: 0 6px 20px rgba(56, 189, 248, 0.28);
 }
 
-.brand-logo,
-.auth-logo {
-  background: #fff;
-  border-radius: 10px;
-  display: grid;
-  place-items: center;
-  box-shadow: 0 6px 20px rgba(2, 6, 23, 0.35);
-}
-
-.brand-logo {
-  padding: 5px 10px;
-}
-
 .brand-logo img {
-  height: 34px;
+  height: 38px;
   width: auto;
   display: block;
 }
 
+/* Thin divider between the logo and the iBox product name */
+.brand-logo + div {
+  padding-left: 14px;
+  border-left: 1px solid var(--border-strong);
+}
+
 .auth-logo {
   width: fit-content;
-  margin: 0 auto 16px;
-  padding: 10px 18px;
-  border-radius: 14px;
+  margin: 0 auto 18px;
 }
 
 .auth-logo img {
-  height: 72px;
+  height: 84px;
   width: auto;
   display: block;
 }

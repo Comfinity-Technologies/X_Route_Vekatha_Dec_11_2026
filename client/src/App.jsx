@@ -214,7 +214,7 @@ export default function App() {
       <header className="topbar">
         <div className="brand">
           <div className="brand-logo">
-            <img src="/logo.png" alt="Exroute Vegatha" />
+            <img src="/logo-dark.png" alt="Exroute Vegatha" />
           </div>
           <div>
             <div className="brand-title">iBox</div>
