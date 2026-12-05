@@ -1,0 +1,536 @@
+import React, { useEffect, useRef, useState } from 'react';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
+import { Globe, Layers } from 'lucide-react';
+import {
+  EMERGENCY_SERVICES,
+  FACILITIES,
+  LOCKED_LOCATIONS,
+  ROUTE_WAYPOINTS,
+} from '@shared/lockedData.js';
+
+const SIGNAL_HEX = {
+  green: '#22c55e',
+  amber: '#f59e0b',
+  red: '#ef4444',
+};
+
+const TRAFFIC_HEX = {
+  clear: '#22c55e',
+  moderate: '#f59e0b',
+  heavy: '#ef4444',
+};
+
+const LABEL_W = 84;
+const LABEL_H = 18;
+
+/**
+ * Picks a vertical offset for each vehicle's speed label so labels don't sit on top of
+ * each other or on the signal timer labels. Returns { [vehicleId]: rectY } relative to
+ * the vehicle dot.
+ */
+function placeVehicleLabels(vehicles, signals) {
+  const boxes = signals
+    .filter((s) => s.svg)
+    .map((s) => ({ x: s.svg.x - 36, y: s.svg.y + 21, w: 72, h: 19 }));
+  const hits = (b) =>
+    boxes.some((o) => b.x < o.x + o.w + 2 && b.x + b.w + 2 > o.x && b.y < o.y + o.h + 2 && b.y + b.h + 2 > o.y);
+
+  const result = {};
+  const ordered = [...vehicles].sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary));
+  for (const v of ordered) {
+    const pt = v.position?.svg;
+    if (!pt) continue;
+    const tries = v.isPrimary ? [-35, 14, -57, 36, -79, 58] : [14, -35, 36, -57, 58, -79, 80, -101];
+    let chosen = tries[0];
+    for (const dy of tries) {
+      if (!hits({ x: pt.x - LABEL_W / 2, y: pt.y + dy, w: LABEL_W, h: LABEL_H })) {
+        chosen = dy;
+        break;
+      }
+    }
+    result[v.id] = chosen;
+    boxes.push({ x: pt.x - LABEL_W / 2, y: pt.y + chosen, w: LABEL_W, h: LABEL_H });
+  }
+  return result;
+}
+
+export default function CorridorMap({
+  activeRoute,
+  vehicles = [],
+  signals = [],
+  nextSignalId = null,
+  showFacilities = true,
+  showEmergency = true,
+  highlightQuery = '',
+  onSelectLoc,
+  compact = false,
+}) {
+  const [mapMode, setMapMode] = useState('offline'); // 'offline' | 'osm'
+  const [tileError, setTileError] = useState(false);
+  const leafletContainerRef = useRef(null);
+  const leafletMapRef = useRef(null);
+  const routeLayerRef = useRef(null);
+  const markersLayerRef = useRef(null);
+
+  const waypoints = activeRoute?.waypoints || ROUTE_WAYPOINTS;
+  const isDefaultCorridor = !activeRoute || activeRoute.id === 'CORRIDOR-01';
+  const query = highlightQuery.trim().toLowerCase();
+
+  // Initialize / tear down Leaflet only when mapMode === 'osm'
+  useEffect(() => {
+    if (mapMode !== 'osm' || !leafletContainerRef.current) return undefined;
+
+    setTileError(false);
+    const map = L.map(leafletContainerRef.current, {
+      center: [12.1, 78.6],
+      zoom: 7,
+      zoomControl: true,
+    });
+
+    const tileLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; OpenStreetMap (Simulated Route Overlay)',
+      maxZoom: 18,
+    });
+
+    tileLayer.on('tileerror', () => setTileError(true));
+    tileLayer.addTo(map);
+
+    routeLayerRef.current = L.layerGroup().addTo(map);
+    markersLayerRef.current = L.layerGroup().addTo(map);
+    leafletMapRef.current = map;
+
+    return () => {
+      map.remove();
+      leafletMapRef.current = null;
+      routeLayerRef.current = null;
+      markersLayerRef.current = null;
+    };
+  }, [mapMode]);
+
+  // Draw active route & traffic segments in Leaflet when activeRoute changes
+  useEffect(() => {
+    if (mapMode !== 'osm' || !leafletMapRef.current || !routeLayerRef.current) return;
+    const map = leafletMapRef.current;
+    const layer = routeLayerRef.current;
+    layer.clearLayers();
+
+    for (let i = 0; i < waypoints.length - 1; i++) {
+      const a = waypoints[i];
+      const b = waypoints[i + 1];
+      const segColor = TRAFFIC_HEX[a.traffic || 'clear'] || '#38bdf8';
+      L.polyline([a.latLng, b.latLng], {
+        color: segColor,
+        weight: 6,
+        opacity: 0.9,
+      })
+        .bindTooltip(`${a.roadName} → ${b.roadName} (${(a.traffic || 'clear').toUpperCase()})`)
+        .addTo(layer);
+    }
+
+    const startWp = waypoints[0];
+    const endWp = waypoints[waypoints.length - 1];
+    if (startWp) {
+      L.circleMarker(startWp.latLng, {
+        radius: 9,
+        color: '#031524',
+        fillColor: '#38bdf8',
+        fillOpacity: 1,
+      })
+        .bindPopup(`<b>FROM:</b> ${activeRoute?.from || 'Start'}`)
+        .addTo(layer);
+    }
+    if (endWp) {
+      L.circleMarker(endWp.latLng, {
+        radius: 9,
+        color: '#031524',
+        fillColor: '#22c55e',
+        fillOpacity: 1,
+      })
+        .bindPopup(`<b>TO:</b> ${activeRoute?.to || 'Destination'}`)
+        .addTo(layer);
+    }
+
+    if (waypoints.length >= 2) {
+      map.fitBounds(
+        L.latLngBounds(waypoints.map((w) => w.latLng)),
+        { padding: [28, 28] }
+      );
+    }
+  }, [mapMode, activeRoute?.id, waypoints, activeRoute?.from, activeRoute?.to]);
+
+  // Update dynamic signal & vehicle markers on Leaflet map
+  useEffect(() => {
+    if (mapMode !== 'osm' || !markersLayerRef.current) return;
+    const layer = markersLayerRef.current;
+    layer.clearLayers();
+
+    signals.forEach((s) => {
+      if (!s.latLng) return;
+      L.circleMarker(s.latLng, {
+        radius: 7,
+        color: '#0f172a',
+        weight: 2,
+        fillColor: SIGNAL_HEX[s.color] || '#22c55e',
+        fillOpacity: 1,
+      })
+        .bindTooltip(`${s.junctionId} ${s.name}: ${s.color.toUpperCase()} (${s.remainingSec}s)`)
+        .addTo(layer);
+    });
+
+    vehicles.forEach((v) => {
+      if (!v.position?.latLng) return;
+      const color = v.isPrimary ? '#38bdf8' : v.isEmergency ? '#ef4444' : '#a78bfa';
+      L.circleMarker(v.position.latLng, {
+        radius: v.isPrimary ? 10 : 7,
+        color: '#fff',
+        weight: 2,
+        fillColor: color,
+        fillOpacity: 0.95,
+      })
+        .bindTooltip(`${v.id} (${v.speedKmh} km/h)`)
+        .addTo(layer);
+    });
+  }, [mapMode, signals, vehicles]);
+
+  const routePointsAttr = waypoints.map((w) => `${w.svg.x},${w.svg.y}`).join(' ');
+  const primary = vehicles.find((v) => v.isPrimary) || vehicles[0];
+  const vehicleLabelY = placeVehicleLabels(vehicles, signals);
+  const startWp = waypoints[0];
+  const endWp = waypoints[waypoints.length - 1];
+
+  return (
+    <div>
+      <div className="row-between" style={{ marginBottom: 10 }}>
+        <div className="row-wrap">
+          <span className="pill sim">
+            <Layers size={13} />
+            {mapMode === 'offline' ? 'Offline Simulated Route Map' : 'Online OSM + Traffic Overlay'}
+          </span>
+          {primary && (
+            <span className="pill">
+              Segment: <strong>{primary.position?.roadName || 'Corridor'}</strong>
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => setMapMode((m) => (m === 'offline' ? 'osm' : 'offline'))}
+        >
+          <Globe size={14} />
+          {mapMode === 'offline' ? 'Switch to Online Map (OSM)' : 'Switch to Offline Vector Map'}
+        </button>
+      </div>
+
+      {tileError && mapMode === 'osm' && (
+        <div className="banner amber" style={{ marginBottom: 10 }}>
+          <span>
+            Online map tiles unreachable — switch back to the <strong>Offline Vector Map</strong> for
+            zero-internet demo view.
+          </span>
+          <button type="button" className="btn btn-sm" onClick={() => setMapMode('offline')}>
+            Use Offline Map
+          </button>
+        </div>
+      )}
+
+      <div className="map-shell">
+        {mapMode === 'osm' ? (
+          <div ref={leafletContainerRef} className="leaflet-box" />
+        ) : (
+          <svg
+            viewBox="0 0 1000 540"
+            className="map-svg"
+            style={{ maxHeight: compact ? 310 : 420 }}
+            role="img"
+            aria-label="Exroute Vegatha Simulated Route & Traffic Map"
+          >
+            <defs>
+              <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+                <path
+                  d="M 40 0 L 0 0 0 40"
+                  fill="none"
+                  stroke="rgba(148,163,184,0.08)"
+                  strokeWidth="1"
+                />
+              </pattern>
+            </defs>
+
+            <rect width="1000" height="540" fill="#07111f" />
+            <rect width="1000" height="540" fill="url(#grid)" />
+
+            {/* Subtle block silhouettes */}
+            <rect x="70" y="70" width="160" height="110" rx="14" fill="rgba(30,41,59,0.45)" />
+            <rect x="290" y="90" width="170" height="90" rx="14" fill="rgba(30,41,59,0.45)" />
+            <rect x="520" y="370" width="210" height="110" rx="14" fill="rgba(30,41,59,0.45)" />
+            <rect x="770" y="300" width="160" height="140" rx="14" fill="rgba(30,41,59,0.45)" />
+
+            {/* Road casing */}
+            <polyline
+              points={routePointsAttr}
+              fill="none"
+              stroke="#1e293b"
+              strokeWidth="26"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+
+            {/* Traffic-coloured route segments (Clear=Green, Moderate=Amber, Heavy=Red) */}
+            {waypoints.slice(0, -1).map((a, idx) => {
+              const b = waypoints[idx + 1];
+              const segHex = TRAFFIC_HEX[a.traffic || 'clear'] || '#38bdf8';
+              return (
+                <line
+                  key={`${a.id}-${b.id}`}
+                  x1={a.svg.x}
+                  y1={a.svg.y}
+                  x2={b.svg.x}
+                  y2={b.svg.y}
+                  stroke={segHex}
+                  strokeWidth="8"
+                  strokeLinecap="round"
+                />
+              );
+            })}
+
+            <polyline
+              points={routePointsAttr}
+              fill="none"
+              stroke="rgba(255,255,255,0.45)"
+              strokeWidth="2"
+              strokeDasharray="10 12"
+            />
+
+            {/* Toll Plaza Marker at midpoint */}
+            {waypoints[Math.floor(waypoints.length / 2)] && (
+              <g
+                transform={`translate(${waypoints[Math.floor(waypoints.length / 2)].svg.x}, ${waypoints[Math.floor(waypoints.length / 2)].svg.y})`}
+              >
+                <rect x="-48" y="-38" width="96" height="22" rx="6" fill="#0f172a" stroke="#f59e0b" />
+                <text
+                  x="0"
+                  y="-23"
+                  textAnchor="middle"
+                  fill="#fcd34d"
+                  fontSize="10"
+                  fontWeight="700"
+                >
+                  TOLL ₹{activeRoute?.tollFeeInr || 45}
+                </text>
+              </g>
+            )}
+
+            {/* Facilities & Emergency pins on default corridor */}
+            {isDefaultCorridor &&
+              showFacilities &&
+              FACILITIES.map((f) => {
+                const match = query && f.name.toLowerCase().includes(query);
+                const badgeColor =
+                  f.category === 'parking' ? '#60a5fa' : f.category === 'ev' ? '#34d399' : '#fbbf24';
+                const tag = f.category === 'parking' ? 'P' : f.category === 'ev' ? 'EV' : 'F';
+                return (
+                  <g key={f.id} transform={`translate(${f.svg.x}, ${f.svg.y})`}>
+                    {match && <circle r="22" fill="rgba(56,189,248,0.28)" />}
+                    <circle r="13" fill="#0f172a" stroke={badgeColor} strokeWidth="2.5" />
+                    <text y="4" textAnchor="middle" fill={badgeColor} fontSize="10" fontWeight="800">
+                      {tag}
+                    </text>
+                  </g>
+                );
+              })}
+
+            {isDefaultCorridor &&
+              showEmergency &&
+              EMERGENCY_SERVICES.map((e) => {
+                const match = query && e.name.toLowerCase().includes(query);
+                const tag = e.type === 'police' ? 'POL' : e.type === 'fire' ? 'FIRE' : '108';
+                return (
+                  <g key={e.id} transform={`translate(${e.svg.x}, ${e.svg.y})`}>
+                    {match && <circle r="22" fill="rgba(239,68,68,0.28)" />}
+                    <rect
+                      x="-18"
+                      y="-11"
+                      width="36"
+                      height="22"
+                      rx="6"
+                      fill="#450a0a"
+                      stroke="#f87171"
+                      strokeWidth="1.5"
+                    />
+                    <text y="4" textAnchor="middle" fill="#fecaca" fontSize="9.5" fontWeight="800">
+                      {tag}
+                    </text>
+                  </g>
+                );
+              })}
+
+            {/* Start / End Pins (FROM -> TO or LOC-1 -> LOC-2) */}
+            {isDefaultCorridor
+              ? Object.values(LOCKED_LOCATIONS).map((loc) => {
+                  const isSelected = primary?.activeLoc === loc.code;
+                  return (
+                    <g
+                      key={loc.code}
+                      transform={`translate(${loc.svg.x}, ${loc.svg.y})`}
+                      style={{ cursor: onSelectLoc ? 'pointer' : 'default' }}
+                      onClick={() => onSelectLoc && onSelectLoc(loc.code)}
+                    >
+                      <circle
+                        r={isSelected ? 22 : 16}
+                        fill={isSelected ? 'rgba(56,189,248,0.22)' : 'rgba(148,163,184,0.12)'}
+                        stroke={isSelected ? '#38bdf8' : '#64748b'}
+                        strokeWidth="2"
+                      />
+                      <rect x="-26" y="-36" width="52" height="20" rx="6" fill="#0284c7" />
+                      <text y="-22" textAnchor="middle" fill="#fff" fontSize="11" fontWeight="800">
+                        {loc.code}
+                      </text>
+                      <text y="33" textAnchor="middle" fill="#cbd5e1" fontSize="10.5" fontWeight="600">
+                        {loc.name.split('(')[0].trim()}
+                      </text>
+                    </g>
+                  );
+                })
+              : (
+                <>
+                  {startWp && (
+                    <g transform={`translate(${startWp.svg.x}, ${startWp.svg.y})`}>
+                      <circle r="18" fill="rgba(56,189,248,0.22)" stroke="#38bdf8" strokeWidth="2" />
+                      <rect x="-46" y="-38" width="92" height="20" rx="6" fill="#0284c7" />
+                      <text y="-24" textAnchor="middle" fill="#fff" fontSize="10.5" fontWeight="800">
+                        FROM: {activeRoute?.from}
+                      </text>
+                    </g>
+                  )}
+                  {endWp && (
+                    <g transform={`translate(${endWp.svg.x}, ${endWp.svg.y})`}>
+                      <circle r="18" fill="rgba(34,197,94,0.22)" stroke="#22c55e" strokeWidth="2" />
+                      <rect x="-46" y="-38" width="92" height="20" rx="6" fill="#15803d" />
+                      <text y="-24" textAnchor="middle" fill="#fff" fontSize="10.5" fontWeight="800">
+                        TO: {activeRoute?.to}
+                      </text>
+                    </g>
+                  )}
+                </>
+              )}
+
+            {/* Traffic Signal Junctions along active route */}
+            {signals.map((sig) => {
+              if (!sig.svg) return null;
+              const hex = SIGNAL_HEX[sig.color] || '#22c55e';
+              const match = query && sig.name.toLowerCase().includes(query);
+              const isNext = nextSignalId && sig.junctionId === nextSignalId;
+              return (
+                <g key={sig.junctionId} transform={`translate(${sig.svg.x}, ${sig.svg.y})`}>
+                  {isNext && (
+                    <circle
+                      r="25"
+                      fill="none"
+                      stroke="#38bdf8"
+                      strokeWidth="2.5"
+                      strokeDasharray="4 3"
+                    />
+                  )}
+                  {match && <circle r="28" fill="rgba(250,204,21,0.25)" />}
+                  <circle r="16" fill="rgba(15,23,42,0.9)" stroke={hex} strokeWidth="3" />
+                  <circle r="6.5" fill={hex} />
+                  <rect x="-36" y="21" width="72" height="19" rx="5" fill="#0f172a" stroke={isNext ? '#38bdf8' : hex} />
+                  <text y="34" textAnchor="middle" fill="#f8fafc" fontSize="9.5" fontWeight="700">
+                    {isNext ? `NEXT ${sig.remainingSec}s` : `${sig.junctionId} • ${sig.remainingSec}s`}
+                  </text>
+                </g>
+              );
+            })}
+
+            {/* V2V Link Dashed Line */}
+            {vehicles.length >= 2 && primary?.position?.svg && vehicles[1]?.position?.svg && (
+              <line
+                x1={primary.position.svg.x}
+                y1={primary.position.svg.y}
+                x2={vehicles[1].position.svg.x}
+                y2={vehicles[1].position.svg.y}
+                stroke="#a78bfa"
+                strokeWidth="2"
+                strokeDasharray="4 4"
+                opacity="0.7"
+              />
+            )}
+
+            {/* Moving Vehicles */}
+            {vehicles.map((v) => {
+              const pt = v.position?.svg;
+              if (!pt) return null;
+              const isPrimary = v.isPrimary;
+              const fill = isPrimary
+                ? '#38bdf8'
+                : v.isEmergency
+                  ? '#ef4444'
+                  : v.safety?.overallLevel === 'red'
+                    ? '#f97316'
+                    : '#a78bfa';
+
+              return (
+                <g key={v.id} transform={`translate(${pt.x}, ${pt.y})`}>
+                  {isPrimary && (
+                    <circle
+                      r="22"
+                      fill="rgba(56,189,248,0.22)"
+                      stroke="#38bdf8"
+                      strokeWidth="1.5"
+                    />
+                  )}
+                  {(() => {
+                    // Leader line when the label had to be pushed away to avoid overlap
+                    const ly = vehicleLabelY[v.id];
+                    const home = isPrimary ? -35 : 14;
+                    if (ly === undefined || ly === home) return null;
+                    return (
+                      <line
+                        x1="0"
+                        y1="0"
+                        x2="0"
+                        y2={ly < 0 ? ly + LABEL_H : ly}
+                        stroke={fill}
+                        strokeWidth="1"
+                        opacity="0.8"
+                      />
+                    );
+                  })()}
+                  <circle r={isPrimary ? 11 : 8} fill={fill} stroke="#ffffff" strokeWidth="2.5" />
+                  <rect
+                    x="-42"
+                    y={vehicleLabelY[v.id] ?? (isPrimary ? -35 : 14)}
+                    width="84"
+                    height="18"
+                    rx="5"
+                    fill="#020617"
+                    stroke={fill}
+                    strokeWidth="1"
+                  />
+                  <text
+                    y={(vehicleLabelY[v.id] ?? (isPrimary ? -35 : 14)) + 13}
+                    textAnchor="middle"
+                    fill="#f8fafc"
+                    fontSize="9.5"
+                    fontWeight="700"
+                  >
+                    {v.id} • {v.speedKmh}km/h
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+        )}
+      </div>
+
+      <div className="map-legend">
+        <span>🟢 Clear Road</span>
+        <span>🟡 Moderate Traffic</span>
+        <span>🔴 Heavy Congestion</span>
+        <span>🔵 Primary Vehicle</span>
+        <span>🚦 Live Signal Timers</span>
+      </div>
+    </div>
+  );
+}
