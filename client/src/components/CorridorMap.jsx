@@ -257,20 +257,20 @@ export default function CorridorMap({
               </pattern>
             </defs>
 
-            <rect width="1000" height="540" fill="#07111f" />
+            <rect width="1000" height="540" fill="#0a0b0f" />
             <rect width="1000" height="540" fill="url(#grid)" />
 
             {/* Subtle block silhouettes */}
-            <rect x="70" y="70" width="160" height="110" rx="14" fill="rgba(30,41,59,0.45)" />
-            <rect x="290" y="90" width="170" height="90" rx="14" fill="rgba(30,41,59,0.45)" />
-            <rect x="520" y="370" width="210" height="110" rx="14" fill="rgba(30,41,59,0.45)" />
-            <rect x="770" y="300" width="160" height="140" rx="14" fill="rgba(30,41,59,0.45)" />
+            <rect x="70" y="70" width="160" height="110" rx="14" fill="rgba(255,255,255,0.035)" />
+            <rect x="290" y="90" width="170" height="90" rx="14" fill="rgba(255,255,255,0.035)" />
+            <rect x="520" y="370" width="210" height="110" rx="14" fill="rgba(255,255,255,0.035)" />
+            <rect x="770" y="300" width="160" height="140" rx="14" fill="rgba(255,255,255,0.035)" />
 
             {/* Road casing */}
             <polyline
               points={routePointsAttr}
               fill="none"
-              stroke="#1e293b"
+              stroke="#262a33"
               strokeWidth="26"
               strokeLinecap="round"
               strokeLinejoin="round"
@@ -307,7 +307,7 @@ export default function CorridorMap({
               <g
                 transform={`translate(${waypoints[Math.floor(waypoints.length / 2)].svg.x}, ${waypoints[Math.floor(waypoints.length / 2)].svg.y})`}
               >
-                <rect x="-48" y="-38" width="96" height="22" rx="6" fill="#0f172a" stroke="#f59e0b" />
+                <rect x="-48" y="-38" width="96" height="22" rx="6" fill="#111318" stroke="#f59e0b" />
                 <text
                   x="0"
                   y="-23"
@@ -332,7 +332,7 @@ export default function CorridorMap({
                 return (
                   <g key={f.id} transform={`translate(${f.svg.x}, ${f.svg.y})`}>
                     {match && <circle r="22" fill="rgba(56,189,248,0.28)" />}
-                    <circle r="13" fill="#0f172a" stroke={badgeColor} strokeWidth="2.5" />
+                    <circle r="13" fill="#111318" stroke={badgeColor} strokeWidth="2.5" />
                     <text y="4" textAnchor="middle" fill={badgeColor} fontSize="10" fontWeight="800">
                       {tag}
                     </text>
@@ -382,7 +382,7 @@ export default function CorridorMap({
                         stroke={isSelected ? '#38bdf8' : '#64748b'}
                         strokeWidth="2"
                       />
-                      <rect x="-26" y="-36" width="52" height="20" rx="6" fill="#0284c7" />
+                      <rect x="-26" y="-36" width="52" height="20" rx="6" fill="#c81e24" />
                       <text y="-22" textAnchor="middle" fill="#fff" fontSize="11" fontWeight="800">
                         {loc.code}
                       </text>
@@ -397,7 +397,7 @@ export default function CorridorMap({
                   {startWp && (
                     <g transform={`translate(${startWp.svg.x}, ${startWp.svg.y})`}>
                       <circle r="18" fill="rgba(56,189,248,0.22)" stroke="#38bdf8" strokeWidth="2" />
-                      <rect x="-46" y="-38" width="92" height="20" rx="6" fill="#0284c7" />
+                      <rect x="-46" y="-38" width="92" height="20" rx="6" fill="#c81e24" />
                       <text y="-24" textAnchor="middle" fill="#fff" fontSize="10.5" fontWeight="800">
                         FROM: {activeRoute?.from}
                       </text>
@@ -433,9 +433,9 @@ export default function CorridorMap({
                     />
                   )}
                   {match && <circle r="28" fill="rgba(250,204,21,0.25)" />}
-                  <circle r="16" fill="rgba(15,23,42,0.9)" stroke={hex} strokeWidth="3" />
+                  <circle r="16" fill="rgba(17,19,24,0.92)" stroke={hex} strokeWidth="3" />
                   <circle r="6.5" fill={hex} />
-                  <rect x="-36" y="21" width="72" height="19" rx="5" fill="#0f172a" stroke={isNext ? '#38bdf8' : hex} />
+                  <rect x="-36" y="21" width="72" height="19" rx="5" fill="#111318" stroke={isNext ? '#38bdf8' : hex} />
                   <text y="34" textAnchor="middle" fill="#f8fafc" fontSize="9.5" fontWeight="700">
                     {isNext ? `NEXT ${sig.remainingSec}s` : `${sig.junctionId} • ${sig.remainingSec}s`}
                   </text>
@@ -504,7 +504,7 @@ export default function CorridorMap({
                     width="84"
                     height="18"
                     rx="5"
-                    fill="#020617"
+                    fill="#0a0b0f"
                     stroke={fill}
                     strokeWidth="1"
                   />

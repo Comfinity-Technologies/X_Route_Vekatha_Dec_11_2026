@@ -9,7 +9,7 @@ export default function RoadmapModal({ open, onClose }) {
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <div className="card-header">
           <h2 className="card-title">
-            <Milestone size={19} color="#38bdf8" />
+            <Milestone size={19} color="#e3262b" />
             Not in the Demo — Exroute Vegatha Roadmap
           </h2>
           <button type="button" className="btn btn-sm" onClick={onClose}>
@@ -80,10 +80,10 @@ export default function RoadmapModal({ open, onClose }) {
 
         <div
           className="signal-card"
-          style={{ marginTop: 14, background: 'rgba(56,189,248,0.08)', borderColor: 'rgba(56,189,248,0.35)' }}
+          style={{ marginTop: 14, background: 'rgba(227,38,43,0.08)', borderColor: 'rgba(227,38,43,0.35)' }}
         >
           <div className="row-wrap">
-            <Cpu size={18} color="#38bdf8" />
+            <Cpu size={18} color="#e3262b" />
             <div style={{ fontSize: 13 }}>
               <strong>Architecture Ready:</strong> Every UI module calls wrapped functions in{' '}
               <code>iboxApi.js</code> (e.g., <code>getSignalState</code>, <code>getVehicles</code>),

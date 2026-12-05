@@ -160,8 +160,8 @@ export default function HomeAndMapPanel({
       <div className="card" style={{ padding: '16px 20px' }}>
         <div className="row-between" style={{ marginBottom: 12, flexWrap: 'wrap' }}>
           <div className="row-wrap">
-            <Route size={18} color="#38bdf8" />
-            <strong style={{ fontSize: 15 }}>Plan Route &amp; Preview Signals</strong>
+            <Route size={18} color="#e3262b" />
+            <h2 className="card-title">Plan Route &amp; Preview Signals</h2>
             {preTravelPlan && (
               <span className="pill sim">
                 {activeRoute?.from} → {activeRoute?.to} • {preTravelPlan.totalDistanceLabel} •{' '}
@@ -327,7 +327,7 @@ export default function HomeAndMapPanel({
         <div className="card">
           <div className="card-header">
             <h2 className="card-title">
-              <Navigation size={17} color="#38bdf8" />
+              <Navigation size={17} color="#e3262b" />
               Live Corridor Map
             </h2>
             <div className="row-wrap">

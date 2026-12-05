@@ -85,7 +85,7 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
         <span className="pill sim" style={{ marginBottom: 10 }}>
           <Lock size={12} /> Licensed Driver Portal
         </span>
-        <h1 style={{ margin: '6px 0 6px', fontSize: 26, letterSpacing: '-0.02em' }}>
+        <h1 style={{ margin: '8px 0 8px', fontSize: 40 }}>
           Welcome to Exroute Vegatha iBox
         </h1>
         <p className="muted" style={{ margin: 0 }}>
@@ -251,7 +251,7 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
               <div style={{ fontWeight: 700, fontSize: 15 }}>
                 <ShieldCheck
                   size={17}
-                  color="#38bdf8"
+                  color="#e3262b"
                   style={{ verticalAlign: 'middle', marginRight: 6 }}
                 />
                 Verify Driver Identity
@@ -276,7 +276,7 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
             {/* OTP */}
             <div className={`verify-tile ${methods.otp ? 'done' : ''}`}>
               <div className="row-wrap">
-                <Smartphone size={18} color="#38bdf8" />
+                <Smartphone size={18} color="#e3262b" />
                 <div>
                   <div style={{ fontWeight: 700, fontSize: 13.5 }}>Quick OTP</div>
                   <div className="muted">Demo code: 1234</div>
