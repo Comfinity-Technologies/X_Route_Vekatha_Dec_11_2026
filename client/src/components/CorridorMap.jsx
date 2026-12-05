@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { Globe, Layers } from 'lucide-react';
+import { Globe, Layers, Satellite } from 'lucide-react';
 import {
   EMERGENCY_SERVICES,
   FACILITIES,
@@ -20,6 +20,39 @@ const TRAFFIC_HEX = {
   moderate: '#f59e0b',
   heavy: '#ef4444',
 };
+
+// Online base maps. Esri World Imagery needs no API key; its attribution must stay visible.
+const ESRI_ATTRIBUTION =
+  'Imagery &copy; Esri, Maxar, Earthstar Geographics &amp; the GIS User Community (Simulated Route Overlay)';
+const BASE_LAYERS = {
+  osm: [
+    {
+      url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+      options: { attribution: '&copy; OpenStreetMap (Simulated Route Overlay)', maxZoom: 18 },
+    },
+  ],
+  satellite: [
+    {
+      url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+      options: { attribution: ESRI_ATTRIBUTION, maxZoom: 19 },
+    },
+    // Road and place-name overlays so the imagery still reads like a map
+    {
+      url: 'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',
+      options: { maxZoom: 19, opacity: 0.7 },
+    },
+    {
+      url: 'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+      options: { maxZoom: 19 },
+    },
+  ],
+};
+
+const MAP_MODES = [
+  { id: 'offline', label: 'Offline' },
+  { id: 'osm', label: 'Street' },
+  { id: 'satellite', label: 'Satellite' },
+];
 
 const LABEL_W = 84;
 const LABEL_H = 18;
@@ -66,35 +99,28 @@ export default function CorridorMap({
   onSelectLoc,
   compact = false,
 }) {
-  const [mapMode, setMapMode] = useState('offline'); // 'offline' | 'osm'
+  const [mapMode, setMapMode] = useState('offline'); // 'offline' | 'osm' | 'satellite'
   const [tileError, setTileError] = useState(false);
   const leafletContainerRef = useRef(null);
   const leafletMapRef = useRef(null);
   const routeLayerRef = useRef(null);
   const markersLayerRef = useRef(null);
+  const baseLayersRef = useRef([]);
+  const isOnline = mapMode !== 'offline';
 
   const waypoints = activeRoute?.waypoints || ROUTE_WAYPOINTS;
   const isDefaultCorridor = !activeRoute || activeRoute.id === 'CORRIDOR-01';
   const query = highlightQuery.trim().toLowerCase();
 
-  // Initialize / tear down Leaflet only when mapMode === 'osm'
+  // Initialize / tear down Leaflet only while an online map (street or satellite) is shown
   useEffect(() => {
-    if (mapMode !== 'osm' || !leafletContainerRef.current) return undefined;
+    if (!isOnline || !leafletContainerRef.current) return undefined;
 
-    setTileError(false);
     const map = L.map(leafletContainerRef.current, {
       center: [12.1, 78.6],
       zoom: 7,
       zoomControl: true,
     });
-
-    const tileLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '&copy; OpenStreetMap (Simulated Route Overlay)',
-      maxZoom: 18,
-    });
-
-    tileLayer.on('tileerror', () => setTileError(true));
-    tileLayer.addTo(map);
 
     routeLayerRef.current = L.layerGroup().addTo(map);
     markersLayerRef.current = L.layerGroup().addTo(map);
@@ -105,15 +131,37 @@ export default function CorridorMap({
       leafletMapRef.current = null;
       routeLayerRef.current = null;
       markersLayerRef.current = null;
+      baseLayersRef.current = [];
     };
-  }, [mapMode]);
+  }, [isOnline]);
+
+  // Swap the base tiles (street ↔ satellite) without rebuilding the map or losing the view
+  useEffect(() => {
+    const map = leafletMapRef.current;
+    if (!isOnline || !map) return;
+
+    setTileError(false);
+    baseLayersRef.current.forEach((layer) => layer.remove());
+    // Tile layers always draw beneath the route and markers; zIndex stacks photo < roads < names
+    baseLayersRef.current = (BASE_LAYERS[mapMode] || BASE_LAYERS.osm).map(({ url, options }, idx) => {
+      const layer = L.tileLayer(url, { ...options, zIndex: idx + 1 });
+      layer.on('tileerror', () => setTileError(true));
+      return layer.addTo(map);
+    });
+  }, [isOnline, mapMode]);
 
   // Draw active route & traffic segments in Leaflet when activeRoute changes
   useEffect(() => {
-    if (mapMode !== 'osm' || !leafletMapRef.current || !routeLayerRef.current) return;
+    if (!isOnline || !leafletMapRef.current || !routeLayerRef.current) return;
     const map = leafletMapRef.current;
     const layer = routeLayerRef.current;
     layer.clearLayers();
+
+    // Dark casing so the route stands out on satellite imagery
+    L.polyline(
+      waypoints.map((w) => w.latLng),
+      { color: '#000', weight: 11, opacity: 0.45, interactive: false }
+    ).addTo(layer);
 
     for (let i = 0; i < waypoints.length - 1; i++) {
       const a = waypoints[i];
@@ -157,11 +205,11 @@ export default function CorridorMap({
         { padding: [28, 28] }
       );
     }
-  }, [mapMode, activeRoute?.id, waypoints, activeRoute?.from, activeRoute?.to]);
+  }, [isOnline, activeRoute?.id, waypoints, activeRoute?.from, activeRoute?.to]);
 
   // Update dynamic signal & vehicle markers on Leaflet map
   useEffect(() => {
-    if (mapMode !== 'osm' || !markersLayerRef.current) return;
+    if (!isOnline || !markersLayerRef.current) return;
     const layer = markersLayerRef.current;
     layer.clearLayers();
 
@@ -191,7 +239,7 @@ export default function CorridorMap({
         .bindTooltip(`${v.id} (${v.speedKmh} km/h)`)
         .addTo(layer);
     });
-  }, [mapMode, signals, vehicles]);
+  }, [isOnline, signals, vehicles]);
 
   const routePointsAttr = waypoints.map((w) => `${w.svg.x},${w.svg.y}`).join(' ');
   const primary = vehicles.find((v) => v.isPrimary) || vehicles[0];
@@ -205,7 +253,11 @@ export default function CorridorMap({
         <div className="row-wrap">
           <span className="pill sim">
             <Layers size={13} />
-            {mapMode === 'offline' ? 'Offline Simulated Route Map' : 'Online OSM + Traffic Overlay'}
+            {mapMode === 'offline'
+              ? 'Offline Simulated Route Map'
+              : mapMode === 'satellite'
+                ? 'Satellite (Esri) + Traffic Overlay'
+                : 'Online OSM + Traffic Overlay'}
           </span>
           {primary && (
             <span className="pill">
@@ -213,17 +265,22 @@ export default function CorridorMap({
             </span>
           )}
         </div>
-        <button
-          type="button"
-          className="btn btn-sm"
-          onClick={() => setMapMode((m) => (m === 'offline' ? 'osm' : 'offline'))}
-        >
-          <Globe size={14} />
-          {mapMode === 'offline' ? 'Switch to Online Map (OSM)' : 'Switch to Offline Vector Map'}
-        </button>
+        <div className="segmented" role="group" aria-label="Map view">
+          {MAP_MODES.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              className={`seg-btn ${mapMode === m.id ? 'active' : ''}`}
+              onClick={() => setMapMode(m.id)}
+            >
+              {m.id === 'satellite' ? <Satellite size={13} /> : m.id === 'osm' ? <Globe size={13} /> : null}
+              {m.label}
+            </button>
+          ))}
+        </div>
       </div>
 
-      {tileError && mapMode === 'osm' && (
+      {tileError && isOnline && (
         <div className="banner amber" style={{ marginBottom: 10 }}>
           <span>
             Online map tiles unreachable — switch back to the <strong>Offline Vector Map</strong> for
@@ -236,7 +293,7 @@ export default function CorridorMap({
       )}
 
       <div className="map-shell">
-        {mapMode === 'osm' ? (
+        {isOnline ? (
           <div ref={leafletContainerRef} className="leaflet-box" />
         ) : (
           <svg
