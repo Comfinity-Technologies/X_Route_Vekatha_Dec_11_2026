@@ -220,8 +220,11 @@ export function createApp() {
       primary.direction = 1;
       if (startDrive !== undefined) {
         primary.liveLocation = Boolean(startDrive);
-        if (startDrive && primary.speedKmh === 0 && !primary.locked) {
+        // Starting a drive sets off at the chosen cruise speed from the start line
+        if (startDrive && !primary.locked) {
           primary.speedKmh = routeDef.cruiseSpeedKmh;
+          delete primary.waitingAtSignal;
+          delete primary.cruiseKmh;
         }
       }
     }

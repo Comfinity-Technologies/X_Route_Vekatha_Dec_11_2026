@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Clock,
   MapPin,
@@ -44,6 +44,8 @@ export default function HomeAndMapPanel({
   const [toInput, setToInput] = useState('Chennai');
   const [cruiseKmh, setCruiseKmh] = useState(55);
   const [planning, setPlanning] = useState(false);
+  const [navigateToken, setNavigateToken] = useState(0); // bumps to put the map into navigation
+  const mapCardRef = useRef(null);
   const [sideTab, setSideTab] = useState('signals'); // 'signals' | 'traffic' | 'v2v'
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -69,34 +71,33 @@ export default function HomeAndMapPanel({
 
   const isActivePreset = (from, to) => routeFrom === from && routeTo === to;
 
-  async function handlePlanSubmit(e) {
-    e.preventDefault();
+  // The demo's main flow: plan the route, set off, and hand the map over to navigation
+  async function startDrive(from = fromInput, to = toInput) {
+    setFromInput(from);
+    setToInput(to);
     setPlanning(true);
     try {
-      await onPlanRoute({
-        from: fromInput,
-        to: toInput,
-        cruiseSpeedKmh: cruiseKmh,
-      });
+      const res = await onPlanRoute({ from, to, cruiseSpeedKmh: cruiseKmh, startDrive: true });
+      if (res?.ok === false) return;
+      setNavigateToken((t) => t + 1);
+      mapCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     } finally {
       setPlanning(false);
     }
   }
 
-  async function applyQuickPreset(from, to, startDrive = false) {
-    setFromInput(from);
-    setToInput(to);
+  async function previewRoute() {
     setPlanning(true);
     try {
-      await onPlanRoute({
-        from,
-        to,
-        cruiseSpeedKmh: cruiseKmh,
-        startDrive,
-      });
+      await onPlanRoute({ from: fromInput, to: toInput, cruiseSpeedKmh: cruiseKmh, startDrive: false });
     } finally {
       setPlanning(false);
     }
+  }
+
+  function handlePlanSubmit(e) {
+    e.preventDefault();
+    startDrive();
   }
 
   async function handleSelectLoc(locCode) {
@@ -114,7 +115,9 @@ export default function HomeAndMapPanel({
   }
 
   const cityNames = [...Object.values(KNOWN_CITIES).map((c) => c.name), 'LOC-1', 'LOC-2'];
-  const isDriving = Boolean(primary?.liveLocation && primary?.speedKmh > 0);
+  const isDriving = Boolean(
+    primary?.liveLocation && (primary?.speedKmh > 0 || primary?.waitingAtSignal)
+  );
 
   // Order signals dynamically from the vehicle's current position: Next -> Next -> Next
   const currentDistM = primary?.position?.distanceM ?? 0;
@@ -174,21 +177,21 @@ export default function HomeAndMapPanel({
             <button
               type="button"
               className={`btn btn-chip ${isActivePreset('Coimbatore', 'Chennai') ? 'btn-primary' : ''}`}
-              onClick={() => applyQuickPreset('Coimbatore', 'Chennai', true)}
+              onClick={() => startDrive('Coimbatore', 'Chennai')}
             >
               Coimbatore → Chennai
             </button>
             <button
               type="button"
               className={`btn btn-chip ${isActivePreset('Chennai', 'Bengaluru') ? 'btn-primary' : ''}`}
-              onClick={() => applyQuickPreset('Chennai', 'Bengaluru', true)}
+              onClick={() => startDrive('Chennai', 'Bengaluru')}
             >
               Chennai → Bengaluru
             </button>
             <button
               type="button"
               className={`btn btn-chip ${isActivePreset('LOC-1', 'LOC-2') ? 'btn-primary' : ''}`}
-              onClick={() => applyQuickPreset('LOC-1', 'LOC-2', true)}
+              onClick={() => startDrive('LOC-1', 'LOC-2')}
             >
               LOC-1 → LOC-2
             </button>
@@ -228,23 +231,33 @@ export default function HomeAndMapPanel({
               onChange={(e) => setCruiseKmh(Number(e.target.value))}
             />
           </div>
-          <button type="submit" className="btn btn-primary" disabled={planning}>
-            <Search size={15} />
-            {planning ? 'Planning...' : 'Get Signals'}
-          </button>
           <button
-            type="button"
-            className={`btn ${isDriving ? '' : 'btn-success'}`}
-            onClick={() =>
-              onTelemetryChange({
-                liveLocation: !isDriving,
-                speedKmh: isDriving ? 0 : cruiseKmh,
-              })
-            }
+            type="submit"
+            className="btn btn-primary btn-drive"
+            disabled={planning || !fromInput.trim() || !toInput.trim()}
           >
-            {isDriving ? <Pause size={15} /> : <Play size={15} />}
-            {isDriving ? 'Pause Drive' : 'Drive Route'}
+            <Play size={16} />
+            {planning ? 'Starting…' : 'Start Drive'}
           </button>
+          <button type="button" className="btn" onClick={previewRoute} disabled={planning}>
+            <Search size={15} />
+            Preview Route
+          </button>
+          {primary?.progress > 0 && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() =>
+                onTelemetryChange({
+                  liveLocation: !isDriving,
+                  speedKmh: isDriving ? 0 : cruiseKmh,
+                })
+              }
+            >
+              {isDriving ? <Pause size={15} /> : <Play size={15} />}
+              {isDriving ? 'Pause' : 'Resume'}
+            </button>
+          )}
         </form>
 
         <datalist id="vegatha-cities">
@@ -324,7 +337,7 @@ export default function HomeAndMapPanel({
       {/* Main 2-Column Cockpit: Hero Map + Tabbed Side Panel */}
       <div className="grid-2">
         {/* Left: Map + Compact Telemetry Strip */}
-        <div className="card">
+        <div className="card map-card" ref={mapCardRef}>
           <div className="card-header">
             <h2 className="card-title">
               <Navigation size={17} color="#e3262b" />
@@ -369,6 +382,7 @@ export default function HomeAndMapPanel({
           </div>
 
           <CorridorMap
+            navigateToken={navigateToken}
             activeRoute={activeRoute}
             vehicles={vehicles}
             signals={signals}

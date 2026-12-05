@@ -104,7 +104,59 @@ function placeVehicleLabels(vehicles, signals) {
   return result;
 }
 
+function formatKm(m) {
+  return m >= 1000 ? `${(m / 1000).toFixed(m >= 10000 ? 0 : 1)} km` : `${Math.max(0, Math.round(m))} m`;
+}
+
+/** Google-Maps-style instruction card: next signal, its live timer and what to do. */
+function NavPanel({ vehicle, routeLenM }) {
+  if (!vehicle || !vehicle.liveLocation) return null;
+  const advice = vehicle.signalAdvice;
+  const sig = advice?.signal;
+  const color = sig?.color || 'green';
+  const remainingM = (vehicle.direction >= 0 ? 1 - vehicle.progress : vehicle.progress) * routeLenM;
+  const waiting = Boolean(vehicle.waitingAtSignal);
+
+  return (
+    <div className={`nav-panel ${color}`}>
+      {advice?.hasUpcoming ? (
+        <>
+          <div className="nav-lamp-box">
+            <span className={`signal-lamp ${color}`} />
+            <span className="nav-timer">{sig.remainingSec}s</span>
+          </div>
+          <div className="nav-main">
+            <div className="nav-title">
+              {waiting ? 'Stopped at ' : ''}
+              {advice.junctionName}
+              {!waiting && <span className="nav-dist"> in {formatKm(advice.distanceAheadM)}</span>}
+            </div>
+            <div className="nav-advice">
+              {waiting
+                ? `Red light — moving off in ${sig.secondsToNextGreen || sig.remainingSec}s`
+                : advice.speedAdvice}
+            </div>
+          </div>
+        </>
+      ) : (
+        <div className="nav-main">
+          <div className="nav-title">No more signals</div>
+          <div className="nav-advice">Continue to destination</div>
+        </div>
+      )}
+      <div className="nav-side">
+        <div className="nav-speed">
+          {vehicle.speedKmh}
+          <small>km/h</small>
+        </div>
+        <div className="nav-left">{formatKm(remainingM)} left</div>
+      </div>
+    </div>
+  );
+}
+
 export default function CorridorMap({
+  navigateToken = 0,
   activeRoute,
   vehicles = [],
   signals = [],
@@ -125,6 +177,9 @@ export default function CorridorMap({
   const fittedRouteKeyRef = useRef(null);
   const [road, setRoad] = useState(null); // { key, geom } real-road geometry for the active route
   const [follow, setFollow] = useState(false); // keep the map centred on the primary vehicle
+  const [pendingFollow, setPendingFollow] = useState(false); // Start Drive: follow once the map is ready
+  const followRef = useRef(false);
+  followRef.current = follow || pendingFollow; // either way, don't re-frame the whole route
   const markerRefs = useRef({ vehicles: new Map(), signals: new Map() });
   const isOnline = mapMode !== 'offline';
 
@@ -263,7 +318,7 @@ export default function CorridorMap({
     // Frame the route only when it changes, so the viewer can zoom and pan freely
     // (re-framed once more when the road shape arrives, since it can bulge past the waypoints)
     const fitKey = `${routeKey}|${roadGeom ? 'road' : 'line'}`;
-    if (waypoints.length >= 2 && fittedRouteKeyRef.current !== fitKey) {
+    if (waypoints.length >= 2 && fittedRouteKeyRef.current !== fitKey && !followRef.current) {
       fittedRouteKeyRef.current = fitKey;
       const bounds = L.latLngBounds(roadGeom ? roadGeom.coords : waypoints.map((w) => w.latLng));
       if (bounds.getNorthEast().distanceTo(bounds.getSouthWest()) < 500) {
@@ -364,6 +419,32 @@ export default function CorridorMap({
     }
   }, [isOnline, signals, vehicles, nextSignalId, roadGeom, follow]);
 
+  // Start Drive: switch to the real map and, once it (and ideally the road shape) is
+  // ready, zoom onto the vehicle and follow it
+  useEffect(() => {
+    if (!navigateToken) return;
+    setFollow(false);
+    setMapMode((m) => (m === 'offline' ? 'satellite' : m));
+    setPendingFollow(true);
+  }, [navigateToken]);
+
+  useEffect(() => {
+    if (!pendingFollow || !isOnline || !leafletMapRef.current) return undefined;
+    const go = () => {
+      setPendingFollow(false);
+      // Leaflet drops a zoom requested mid-animation, so wait for any running zoom to end
+      const map = leafletMapRef.current;
+      if (map?._animatingZoom) map.once('zoomend', startFollowing);
+      else startFollowing();
+    };
+    if (roadGeom) {
+      go();
+      return undefined;
+    }
+    const timer = setTimeout(go, 3500); // routing slow or offline: follow the straight-line route
+    return () => clearTimeout(timer);
+  }, [pendingFollow, isOnline, roadGeom]);
+
   function startFollowing() {
     const map = leafletMapRef.current;
     const primaryVehicle = vehicles.find((v) => v.isPrimary);
@@ -371,7 +452,9 @@ export default function CorridorMap({
     const latLng = roadGeom
       ? pointAtFraction(roadGeom, primaryVehicle.progress)
       : primaryVehicle.position?.latLng;
-    if (latLng) map.setView(latLng, Math.max(map.getZoom(), 15));
+    // Street level in the city, a little wider on highways so the next signal is in view
+    const navZoom = routeLenM <= 10000 ? 16 : 14;
+    if (latLng) map.setView(latLng, Math.max(map.getZoom(), navZoom));
     setFollow(true);
   }
 
@@ -439,6 +522,8 @@ export default function CorridorMap({
         </div>
       )}
 
+      <div className="map-frame">
+        <NavPanel vehicle={vehicles.find((v) => v.isPrimary)} routeLenM={routeLenM} />
       <div className="map-shell">
         {isOnline ? (
           <div ref={leafletContainerRef} className="leaflet-box" />
@@ -726,6 +811,8 @@ export default function CorridorMap({
             })}
           </svg>
         )}
+      </div>
+
       </div>
 
       <div className="map-legend">
