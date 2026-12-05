@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { Globe, Layers, Satellite } from 'lucide-react';
+import { Globe, Layers, Navigation, Satellite } from 'lucide-react';
 import {
   EMERGENCY_SERVICES,
   FACILITIES,
@@ -60,6 +60,16 @@ const MAP_MODES = [
   { id: 'satellite', label: 'Satellite' },
 ];
 
+/** Compass bearing in degrees from a to b ([lat, lng]); 0 = north, 90 = east. */
+function bearingDeg(a, b) {
+  const toRad = (d) => (d * Math.PI) / 180;
+  const y = Math.sin(toRad(b[1] - a[1])) * Math.cos(toRad(b[0]));
+  const x =
+    Math.cos(toRad(a[0])) * Math.sin(toRad(b[0])) -
+    Math.sin(toRad(a[0])) * Math.cos(toRad(b[0])) * Math.cos(toRad(b[1] - a[1]));
+  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+}
+
 const LABEL_W = 84;
 const LABEL_H = 18;
 
@@ -114,6 +124,8 @@ export default function CorridorMap({
   const baseLayersRef = useRef([]);
   const fittedRouteKeyRef = useRef(null);
   const [road, setRoad] = useState(null); // { key, geom } real-road geometry for the active route
+  const [follow, setFollow] = useState(false); // keep the map centred on the primary vehicle
+  const markerRefs = useRef({ vehicles: new Map(), signals: new Map() });
   const isOnline = mapMode !== 'offline';
 
   const waypoints = activeRoute?.waypoints || ROUTE_WAYPOINTS;
@@ -150,7 +162,17 @@ export default function CorridorMap({
       markersLayerRef.current = null;
       baseLayersRef.current = [];
       fittedRouteKeyRef.current = null;
+      markerRefs.current = { vehicles: new Map(), signals: new Map() };
     };
+  }, [isOnline]);
+
+  // Dragging the map hands control back to the viewer, like Google Maps
+  useEffect(() => {
+    const map = leafletMapRef.current;
+    if (!isOnline || !map) return undefined;
+    const stopFollowing = () => setFollow(false);
+    map.on('dragstart', stopFollowing);
+    return () => map.off('dragstart', stopFollowing);
   }, [isOnline]);
 
   // Swap the base tiles (street ↔ satellite) without rebuilding the map or losing the view
@@ -253,47 +275,105 @@ export default function CorridorMap({
     }
   }, [isOnline, routeKey, roadGeom]);
 
-  // Update dynamic signal & vehicle markers on Leaflet map
+  // Update signal & vehicle markers in place (setLatLng) so CSS can glide them between
+  // the 500 ms data updates instead of jumping; rebuilding them would reset the animation
   useEffect(() => {
     if (!isOnline || !markersLayerRef.current) return;
     const layer = markersLayerRef.current;
-    layer.clearLayers();
+    const refs = markerRefs.current;
+
+    const upsert = (store, id, latLng, html, opts) => {
+      let entry = store.get(id);
+      if (!entry) {
+        const marker = L.marker(latLng, {
+          ...opts,
+          icon: L.divIcon({ className: 'lf-marker lf-glide', iconSize: [0, 0], html }),
+        }).addTo(layer);
+        entry = { marker, html };
+        store.set(id, entry);
+      } else {
+        entry.marker.setLatLng(latLng);
+        if (entry.html !== html) {
+          const el = entry.marker.getElement()?.firstElementChild;
+          if (el) el.outerHTML = html; // swap contents, keep the moving wrapper element
+          entry.html = html;
+        }
+      }
+      return entry.marker;
+    };
+    const setTip = (marker, text) =>
+      marker.getTooltip() ? marker.setTooltipContent(text) : marker.bindTooltip(text);
+    const prune = (store, liveIds) => {
+      for (const [id, entry] of store) {
+        if (!liveIds.has(id)) {
+          entry.marker.remove();
+          store.delete(id);
+        }
+      }
+    };
 
     // Labelled markers so signals and vehicles are easy to tell apart on street/satellite
+    const liveSignals = new Set();
     signals.forEach((s) => {
       const latLng = roadGeom ? pointAtFraction(roadGeom, fractionOf(s.distanceM)) : s.latLng;
       if (!latLng) return;
+      liveSignals.add(s.junctionId);
       const hex = SIGNAL_HEX[s.color] || '#22c55e';
       const isNext = nextSignalId && s.junctionId === nextSignalId;
-      L.marker(latLng, {
-        zIndexOffset: 100,
-        icon: L.divIcon({
-          className: 'lf-marker',
-          iconSize: [0, 0],
-          html: `<div class="lf-signal${isNext ? ' next' : ''}" style="--c:${hex}"><span class="lf-lamp"></span><span class="lf-tag">${isNext ? 'NEXT ' : ''}${s.junctionId} • ${s.remainingSec}s</span></div>`,
-        }),
-      })
-        .bindTooltip(`${s.junctionId} ${s.name}: ${s.color.toUpperCase()} (${s.remainingSec}s)`)
-        .addTo(layer);
+      upsert(
+        refs.signals,
+        s.junctionId,
+        latLng,
+        `<div class="lf-signal${isNext ? ' next' : ''}" style="--c:${hex}"><span class="lf-lamp"></span><span class="lf-tag">${isNext ? 'NEXT ' : ''}${s.junctionId} • ${s.remainingSec}s</span></div>`,
+        { zIndexOffset: 100 }
+      );
+      setTip(refs.signals.get(s.junctionId).marker, `${s.junctionId} ${s.name}: ${s.color.toUpperCase()} (${s.remainingSec}s)`);
     });
+    prune(refs.signals, liveSignals);
 
+    const liveVehicles = new Set();
+    let primaryLatLng = null;
     vehicles.forEach((v) => {
       const latLng = roadGeom ? pointAtFraction(roadGeom, v.progress) : v.position?.latLng;
       if (!latLng) return;
+      liveVehicles.add(v.id);
       const color = v.isPrimary ? '#38bdf8' : v.isEmergency ? '#ef4444' : '#a78bfa';
       const status = v.waitingAtSignal ? 'STOP' : `${v.speedKmh}km/h`;
-      L.marker(latLng, {
-        zIndexOffset: v.isPrimary ? 1000 : 500,
-        icon: L.divIcon({
-          className: 'lf-marker',
-          iconSize: [0, 0],
-          html: `<div class="lf-vehicle${v.isPrimary ? ' primary' : ''}" style="--c:${color}"><span class="lf-dot"></span><span class="lf-tag">${v.id} • ${status}</span></div>`,
-        }),
-      })
-        .bindTooltip(`${v.callsign || v.id} (${v.speedKmh} km/h)`)
-        .addTo(layer);
+      // Heading along the road (or the straight segment) in the direction of travel
+      const ahead = roadGeom
+        ? pointAtFraction(roadGeom, v.progress + (v.direction >= 0 ? 0.002 : -0.002))
+        : null;
+      const heading = ahead ? bearingDeg(latLng, ahead) : 0;
+      const mark = v.isPrimary
+        ? `<span class="lf-arrow" style="transform: rotate(${Math.round(heading)}deg)"></span>`
+        : '<span class="lf-dot"></span>';
+      upsert(
+        refs.vehicles,
+        v.id,
+        latLng,
+        `<div class="lf-vehicle${v.isPrimary ? ' primary' : ''}" style="--c:${color}">${mark}<span class="lf-tag">${v.id} • ${status}</span></div>`,
+        { zIndexOffset: v.isPrimary ? 1000 : 500 }
+      );
+      setTip(refs.vehicles.get(v.id).marker, `${v.callsign || v.id} (${v.speedKmh} km/h)`);
+      if (v.isPrimary) primaryLatLng = latLng;
     });
-  }, [isOnline, signals, vehicles, nextSignalId, roadGeom]);
+    prune(refs.vehicles, liveVehicles);
+
+    if (follow && primaryLatLng && leafletMapRef.current) {
+      leafletMapRef.current.panTo(primaryLatLng, { animate: true, duration: 0.5, easeLinearity: 1 });
+    }
+  }, [isOnline, signals, vehicles, nextSignalId, roadGeom, follow]);
+
+  function startFollowing() {
+    const map = leafletMapRef.current;
+    const primaryVehicle = vehicles.find((v) => v.isPrimary);
+    if (!map || !primaryVehicle) return;
+    const latLng = roadGeom
+      ? pointAtFraction(roadGeom, primaryVehicle.progress)
+      : primaryVehicle.position?.latLng;
+    if (latLng) map.setView(latLng, Math.max(map.getZoom(), 15));
+    setFollow(true);
+  }
 
   const routePointsAttr = waypoints.map((w) => `${w.svg.x},${w.svg.y}`).join(' ');
   const primary = vehicles.find((v) => v.isPrimary) || vehicles[0];
@@ -319,6 +399,18 @@ export default function CorridorMap({
             </span>
           )}
         </div>
+        <div className="row-wrap">
+        {isOnline && (
+          <button
+            type="button"
+            className={`btn btn-sm ${follow ? 'btn-primary' : ''}`}
+            onClick={() => (follow ? setFollow(false) : startFollowing())}
+            title="Keep the map centred on your vehicle"
+          >
+            <Navigation size={13} />
+            {follow ? 'Following' : 'Follow'}
+          </button>
+        )}
         <div className="segmented" role="group" aria-label="Map view">
           {MAP_MODES.map((m) => (
             <button
@@ -331,6 +423,7 @@ export default function CorridorMap({
               {m.label}
             </button>
           ))}
+        </div>
         </div>
       </div>
 

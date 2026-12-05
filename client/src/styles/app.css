@@ -629,6 +629,26 @@ h1 {
   padding: 1px 6px;
 }
 
+/* Markers glide between the 500 ms simulation updates */
+.lf-glide {
+  transition: transform 0.5s linear;
+}
+
+/* During zoom, follow Leaflet's own zoom animation instead */
+.leaflet-zoom-anim .lf-glide {
+  transition: transform 0.25s cubic-bezier(0, 0, 0.25, 1);
+}
+
+/* Primary vehicle: navigation arrow that points along the road */
+.lf-arrow {
+  width: 26px;
+  height: 26px;
+  background: var(--c);
+  clip-path: polygon(50% 0, 92% 100%, 50% 76%, 8% 100%);
+  filter: drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 1.5px #fff) drop-shadow(0 2px 4px rgba(0, 0, 0, 0.7));
+  transition: transform 0.5s linear;
+}
+
 /* Vehicle labels sit above the dot, signal labels below, so they rarely collide */
 .lf-vehicle {
   flex-direction: column-reverse;
