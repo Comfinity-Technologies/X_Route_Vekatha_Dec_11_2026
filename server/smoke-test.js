@@ -1,5 +1,20 @@
 import assert from 'node:assert/strict';
+import { applyRoadDistance, buildRouteDefinition } from '../shared/simulation.js';
 import { createApp } from './index.js';
+
+// Keep the smoke test offline and deterministic: no OSRM road-distance lookups
+process.env.ROAD_DISTANCE = 'off';
+
+// Real-road rescaling keeps every progress fraction and renames KM-marked signals
+{
+  const route = buildRouteDefinition('Palakkad', 'Coimbatore');
+  const before = route.junctions.map((j) => j.distanceM / route.totalLengthM);
+  assert.equal(applyRoadDistance(route, 56000), true);
+  assert.equal(route.totalLengthM, 56000);
+  route.junctions.forEach((j, i) => assert.ok(Math.abs(j.distanceM / 56000 - before[i]) < 0.001));
+  assert.ok(route.junctions.some((j) => j.name.includes(`KM ${Math.round(route.junctions[1].distanceM / 1000)}`)));
+  assert.equal(applyRoadDistance(route, 99000), false); // applied only once
+}
 
 const app = createApp();
 const server = app.listen(0, async () => {

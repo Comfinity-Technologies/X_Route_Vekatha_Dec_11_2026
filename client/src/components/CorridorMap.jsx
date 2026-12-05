@@ -13,7 +13,7 @@ import {
   pointAtFraction,
   roadRouteRequestPoints,
   sliceByFraction,
-} from '../utils/roadRoute.js';
+} from '@shared/roadRoute.js';
 
 const SIGNAL_HEX = {
   green: '#22c55e',

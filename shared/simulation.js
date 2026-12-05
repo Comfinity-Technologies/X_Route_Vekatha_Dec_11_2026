@@ -494,6 +494,30 @@ function nowTimeStr() {
 /**
  * Advances moving vehicles along the locked corridor.
  */
+/**
+ * Rescales a route to its real driving distance. Every distance (waypoints, signals,
+ * toll gate, total) is multiplied by the same factor, so progress fractions — and
+ * therefore every vehicle's position — stay put. Applied once per route.
+ */
+export function applyRoadDistance(route, roadDistanceM) {
+  if (!route || route.distanceSource === 'road' || !(roadDistanceM > 0)) return false;
+  const oldTotal = route.totalLengthM || CORRIDOR_INFO.totalLengthM;
+  const ratio = roadDistanceM / oldTotal;
+  const scale = (m) => Math.round(m * ratio);
+
+  route.totalLengthM = Math.round(roadDistanceM);
+  route.waypoints = route.waypoints.map((w) => ({ ...w, distanceM: scale(w.distanceM) }));
+  route.junctions = route.junctions.map((j) => ({
+    ...j,
+    distanceM: scale(j.distanceM),
+    // Generated signal names carry their KM marker; keep them truthful
+    name: j.name.replace(/Corridor KM \d+/, `Corridor KM ${Math.round(scale(j.distanceM) / 1000)}`),
+  }));
+  if (Number.isFinite(route.tollGateDistanceM)) route.tollGateDistanceM = scale(route.tollGateDistanceM);
+  route.distanceSource = 'road';
+  return true;
+}
+
 const SIGNAL_STOP_GAP_M = 12; // vehicles wait this far before the junction stop line
 
 function resumeFromSignal(v) {
@@ -556,8 +580,8 @@ export function advanceSimulationTick(state, deltaSec = 1) {
       metersPerSec = baseMetersPerSec * 10;
     } else if (pace === '50x') {
       metersPerSec = baseMetersPerSec * 50;
-    } else if (routeLenM <= 5000) {
-      // Short urban corridor: smooth ~2.5x pace so 900m -> 800m -> 200m glides cleanly
+    } else if (routeLenM <= 10000) {
+      // Short urban corridor (real road ~5.6 km): smooth ~2.5x pace so 900m -> 800m -> 200m glides cleanly
       metersPerSec = baseMetersPerSec * 2.5;
     } else {
       // Long highway Auto-Approach: fast km cruise, smooth 100m/50m steps near junctions

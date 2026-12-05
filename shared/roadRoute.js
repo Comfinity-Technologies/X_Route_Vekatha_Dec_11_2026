@@ -1,7 +1,7 @@
-// Snaps the simulated route onto real roads for the street / satellite map views.
-// Uses the public OSRM demo server (OpenStreetMap data, no API key). The simulation
-// itself is unchanged: vehicles and signals keep their progress along the route,
-// and we place them at that same fraction of the road geometry.
+// Real-road shape and length for a route, from the public OSRM demo server
+// (OpenStreetMap data, no API key). Shared by the server, the offline browser
+// simulation and the map, so all three agree on the same road distance.
+// The map places vehicles and signals at their progress fraction along the road.
 
 const OSRM_URL = 'https://router.project-osrm.org/route/v1/driving/';
 const CACHE_PREFIX = 'vegatha-road-v2:';
@@ -55,7 +55,7 @@ export async function fetchRoadGeometry(points) {
   if (memoryCache.has(key)) return memoryCache.get(key);
 
   try {
-    const stored = localStorage.getItem(CACHE_PREFIX + key);
+    const stored = globalThis.localStorage?.getItem(CACHE_PREFIX + key);
     if (stored) {
       const { coords, distanceM } = JSON.parse(stored);
       const geom = buildGeometry(coords, distanceM);
@@ -84,7 +84,7 @@ export async function fetchRoadGeometry(points) {
     const geom = buildGeometry(coords, route.distance);
     memoryCache.set(key, geom);
     try {
-      localStorage.setItem(CACHE_PREFIX + key, JSON.stringify({ coords, distanceM: route.distance }));
+      globalThis.localStorage?.setItem(CACHE_PREFIX + key, JSON.stringify({ coords, distanceM: route.distance }));
     } catch {
       // quota exceeded — the memory cache still covers this session
     }
@@ -126,4 +126,10 @@ export function sliceByFraction(geom, from, to) {
   }
   out.push(pointAtFraction(geom, to));
   return out;
+}
+
+/** Real driving distance (m) for a route definition, or null if routing is unavailable. */
+export async function measureRoadDistance(route) {
+  const geom = await fetchRoadGeometry(roadRouteRequestPoints(route, route?.waypoints));
+  return geom?.roadDistanceM || null;
 }

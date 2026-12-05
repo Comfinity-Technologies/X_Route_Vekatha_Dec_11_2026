@@ -12,6 +12,7 @@ import {
 } from '../shared/lockedData.js';
 import {
   advanceSimulationTick,
+  applyRoadDistance,
   attemptVehicleLock,
   buildRouteDefinition,
   clamp,
@@ -22,6 +23,7 @@ import {
   getSignalState,
   validateLicenceNo,
 } from '../shared/simulation.js';
+import { measureRoadDistance } from '../shared/roadRoute.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -32,6 +34,22 @@ export function createApp() {
   app.use(express.json());
 
   let simState = createInitialSimulationState();
+
+  // Swap the route's estimated length for its real driving distance once OSRM answers.
+  // Runs in the background: the route is usable immediately and upgrades in place.
+  function upgradeToRoadDistance() {
+    const route = simState.activeRoute;
+    if (!route || route.distanceSource === 'road' || process.env.ROAD_DISTANCE === 'off') return;
+    measureRoadDistance(route).then((roadM) => {
+      if (simState.activeRoute !== route || !applyRoadDistance(route, roadM)) return;
+      pushNotification(
+        'green',
+        'Route Planner',
+        `${route.from} → ${route.to} measured on real roads: ${(roadM / 1000).toFixed(1)} km.`
+      );
+    });
+  }
+  upgradeToRoadDistance();
 
   function nowTimeStr() {
     return new Date().toTimeString().slice(0, 8);
@@ -202,6 +220,7 @@ export function createApp() {
     routeDef.cruiseSpeedKmh = clamp(Number(cruiseSpeedKmh) || 50, 20, 80);
     simState.activeRoute = routeDef;
     simState.tollPassed = false;
+    upgradeToRoadDistance();
 
     const primary = getPrimaryVehicle();
     if (primary) {
@@ -593,6 +612,7 @@ export function createApp() {
   // --- Demo Reset ---
   app.post('/api/demo/reset', (_req, res) => {
     simState = createInitialSimulationState();
+    upgradeToRoadDistance();
     res.json({ ok: true, simulated: true, message: 'Simulation state reset to demo baseline.' });
   });
 

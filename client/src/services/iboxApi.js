@@ -7,6 +7,7 @@ import {
 } from '@shared/lockedData.js';
 import {
   advanceSimulationTick,
+  applyRoadDistance,
   attemptVehicleLock,
   buildRouteDefinition,
   clamp,
@@ -17,11 +18,13 @@ import {
   getSignalState as computeSignalState,
   validateLicenceNo,
 } from '@shared/simulation.js';
+import { measureRoadDistance } from '@shared/roadRoute.js';
 
 const STORAGE_KEY = 'vegatha_ibox_offline_state_v1';
 const MODE_KEY = 'vegatha_ibox_mode_v1';
 
 let offlineState = loadOfflineState();
+upgradeOfflineRoadDistance();
 let transportMode = localStorage.getItem(MODE_KEY) || 'auto'; // 'auto' | 'offline' | 'api'
 let activeConnection = 'checking'; // 'api' | 'offline' | 'checking'
 let lastTickMs = Date.now();
@@ -37,6 +40,22 @@ function loadOfflineState() {
     // ignore corrupted storage
   }
   return createInitialSimulationState();
+}
+
+// Same as the server: swap the estimated route length for the real driving distance
+// once OSRM answers (cached after the first lookup, so it also works offline later)
+function upgradeOfflineRoadDistance() {
+  const route = offlineState.activeRoute;
+  if (!route || route.distanceSource === 'road') return;
+  measureRoadDistance(route).then((roadM) => {
+    if (offlineState.activeRoute !== route || !applyRoadDistance(route, roadM)) return;
+    pushOfflineNotification(
+      'green',
+      'Route Planner',
+      `${route.from} → ${route.to} measured on real roads: ${(roadM / 1000).toFixed(1)} km.`
+    );
+    persistOfflineState();
+  });
 }
 
 function persistOfflineState() {
@@ -183,6 +202,7 @@ export const iboxApi = {
         routeDef.cruiseSpeedKmh = clamp(Number(cruiseSpeedKmh) || 50, 20, 80);
         offlineState.activeRoute = routeDef;
         offlineState.tollPassed = false;
+        upgradeOfflineRoadDistance();
 
         const primary = offlineState.fleet.find((v) => v.isPrimary);
         if (primary) {
@@ -726,6 +746,7 @@ export const iboxApi = {
 
   async resetDemo() {
     offlineState = createInitialSimulationState();
+    upgradeOfflineRoadDistance();
     persistOfflineState();
     if (transportMode !== 'offline') {
       try {
