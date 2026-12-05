@@ -570,6 +570,79 @@ h1 {
   color: var(--text-muted);
 }
 
+/* Leaflet signal & vehicle markers (street / satellite views) */
+.lf-marker {
+  background: none;
+  border: none;
+}
+
+.lf-signal,
+.lf-vehicle {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  pointer-events: auto;
+}
+
+.lf-lamp {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--c);
+  border: 3px solid #111318;
+  box-shadow: 0 0 0 2px var(--c), 0 0 12px var(--c);
+}
+
+.lf-signal.next .lf-lamp {
+  outline: 2px dashed #fff;
+  outline-offset: 4px;
+}
+
+.lf-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--c);
+  border: 2.5px solid #fff;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.6);
+}
+
+.lf-vehicle.primary .lf-dot {
+  width: 20px;
+  height: 20px;
+  box-shadow: 0 0 0 6px rgba(56, 189, 248, 0.3), 0 2px 6px rgba(0, 0, 0, 0.6);
+}
+
+.lf-tag {
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  color: #fff;
+  background: rgba(10, 11, 15, 0.88);
+  border: 1px solid var(--c);
+  border-radius: 5px;
+  padding: 1px 6px;
+}
+
+/* Vehicle labels sit above the dot, signal labels below, so they rarely collide */
+.lf-vehicle {
+  flex-direction: column-reverse;
+  transform: translate(-50%, calc(-100% + 10px));
+}
+
+.lf-vehicle.primary {
+  transform: translate(-50%, calc(-100% + 13px));
+}
+
+.lf-signal {
+  transform: translate(-50%, -11px);
+}
+
 /* --- Telemetry Sliders --- */
 .slider-row {
   display: flex;

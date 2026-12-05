@@ -941,16 +941,18 @@ export function buildRouteDefinition(fromInput = 'Coimbatore', toInput = 'Chenna
   }
 
   // Fallback: generate deterministic simulated highway between any two entered cities/places
-  const startCity =
-    Object.values(KNOWN_CITIES).find((c) => fLow.includes(c.name.toLowerCase())) || {
-      name: fromClean,
-      latLng: [11.0168, 76.9558],
-    };
-  const endCity =
-    Object.values(KNOWN_CITIES).find((c) => tLow.includes(c.name.toLowerCase())) || {
-      name: toClean,
-      latLng: [13.0827, 80.2707],
-    };
+  const findCity = (low) =>
+    Object.values(KNOWN_CITIES).find((c) =>
+      [c.name, ...(c.aliases || [])].some((n) => low.includes(n.toLowerCase()))
+    );
+  const startCity = findCity(fLow) || { name: fromClean, latLng: [11.0168, 76.9558] };
+  const endCity = findCity(tLow) || { name: toClean, latLng: [13.0827, 80.2707] };
+
+  // An unknown place must never sit on top of the other end, or the whole route
+  // (and every signal on it) collapses to a single point on the map
+  if (haversineKm(startCity.latLng, endCity.latLng) < 5) {
+    startCity.latLng = [endCity.latLng[0] - 0.35, endCity.latLng[1] - 0.4];
+  }
 
   const crowKm = Math.max(Math.round(haversineKm(startCity.latLng, endCity.latLng) * 1.18), 24);
   const totalLengthM = crowKm * 1000;

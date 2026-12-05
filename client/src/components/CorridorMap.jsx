@@ -106,11 +106,20 @@ export default function CorridorMap({
   const routeLayerRef = useRef(null);
   const markersLayerRef = useRef(null);
   const baseLayersRef = useRef([]);
+  const fittedRouteKeyRef = useRef(null);
   const isOnline = mapMode !== 'offline';
 
   const waypoints = activeRoute?.waypoints || ROUTE_WAYPOINTS;
   const isDefaultCorridor = !activeRoute || activeRoute.id === 'CORRIDOR-01';
   const query = highlightQuery.trim().toLowerCase();
+  // Stable identity for the route: data polls hand us a fresh array every 500 ms
+  const routeKey = [
+    activeRoute?.id,
+    activeRoute?.from,
+    activeRoute?.to,
+    JSON.stringify(waypoints[0]?.latLng),
+    JSON.stringify(waypoints[waypoints.length - 1]?.latLng),
+  ].join('|');
 
   // Initialize / tear down Leaflet only while an online map (street or satellite) is shown
   useEffect(() => {
@@ -132,6 +141,7 @@ export default function CorridorMap({
       routeLayerRef.current = null;
       markersLayerRef.current = null;
       baseLayersRef.current = [];
+      fittedRouteKeyRef.current = null;
     };
   }, [isOnline]);
 
@@ -199,13 +209,18 @@ export default function CorridorMap({
         .addTo(layer);
     }
 
-    if (waypoints.length >= 2) {
-      // Zoomed out past the route itself so the surrounding area gives context
-      map.fitBounds(L.latLngBounds(waypoints.map((w) => w.latLng)).pad(0.45), {
-        padding: [20, 20],
-      });
+    // Frame the route only when it changes, so the viewer can zoom and pan freely
+    if (waypoints.length >= 2 && fittedRouteKeyRef.current !== routeKey) {
+      fittedRouteKeyRef.current = routeKey;
+      const bounds = L.latLngBounds(waypoints.map((w) => w.latLng));
+      if (bounds.getNorthEast().distanceTo(bounds.getSouthWest()) < 500) {
+        map.setView(bounds.getCenter(), 13); // degenerate route: avoid zooming to street level
+      } else {
+        // Zoomed out past the route itself so the surrounding area gives context
+        map.fitBounds(bounds.pad(0.45), { padding: [20, 20] });
+      }
     }
-  }, [isOnline, activeRoute?.id, waypoints, activeRoute?.from, activeRoute?.to]);
+  }, [isOnline, routeKey]);
 
   // Update dynamic signal & vehicle markers on Leaflet map
   useEffect(() => {
@@ -213,14 +228,18 @@ export default function CorridorMap({
     const layer = markersLayerRef.current;
     layer.clearLayers();
 
+    // Labelled markers so signals and vehicles are easy to tell apart on street/satellite
     signals.forEach((s) => {
       if (!s.latLng) return;
-      L.circleMarker(s.latLng, {
-        radius: 7,
-        color: '#0f172a',
-        weight: 2,
-        fillColor: SIGNAL_HEX[s.color] || '#22c55e',
-        fillOpacity: 1,
+      const hex = SIGNAL_HEX[s.color] || '#22c55e';
+      const isNext = nextSignalId && s.junctionId === nextSignalId;
+      L.marker(s.latLng, {
+        zIndexOffset: 100,
+        icon: L.divIcon({
+          className: 'lf-marker',
+          iconSize: [0, 0],
+          html: `<div class="lf-signal${isNext ? ' next' : ''}" style="--c:${hex}"><span class="lf-lamp"></span><span class="lf-tag">${isNext ? 'NEXT ' : ''}${s.junctionId} • ${s.remainingSec}s</span></div>`,
+        }),
       })
         .bindTooltip(`${s.junctionId} ${s.name}: ${s.color.toUpperCase()} (${s.remainingSec}s)`)
         .addTo(layer);
@@ -229,17 +248,19 @@ export default function CorridorMap({
     vehicles.forEach((v) => {
       if (!v.position?.latLng) return;
       const color = v.isPrimary ? '#38bdf8' : v.isEmergency ? '#ef4444' : '#a78bfa';
-      L.circleMarker(v.position.latLng, {
-        radius: v.isPrimary ? 10 : 7,
-        color: '#fff',
-        weight: 2,
-        fillColor: color,
-        fillOpacity: 0.95,
+      const status = v.waitingAtSignal ? 'STOP' : `${v.speedKmh}km/h`;
+      L.marker(v.position.latLng, {
+        zIndexOffset: v.isPrimary ? 1000 : 500,
+        icon: L.divIcon({
+          className: 'lf-marker',
+          iconSize: [0, 0],
+          html: `<div class="lf-vehicle${v.isPrimary ? ' primary' : ''}" style="--c:${color}"><span class="lf-dot"></span><span class="lf-tag">${v.id} • ${status}</span></div>`,
+        }),
       })
-        .bindTooltip(`${v.id} (${v.speedKmh} km/h)`)
+        .bindTooltip(`${v.callsign || v.id} (${v.speedKmh} km/h)`)
         .addTo(layer);
     });
-  }, [isOnline, signals, vehicles]);
+  }, [isOnline, signals, vehicles, nextSignalId]);
 
   const routePointsAttr = waypoints.map((w) => `${w.svg.x},${w.svg.y}`).join(' ');
   const primary = vehicles.find((v) => v.isPrimary) || vehicles[0];
