@@ -8,6 +8,12 @@ import {
   LOCKED_LOCATIONS,
   ROUTE_WAYPOINTS,
 } from '@shared/lockedData.js';
+import {
+  fetchRoadGeometry,
+  pointAtFraction,
+  roadRouteRequestPoints,
+  sliceByFraction,
+} from '../utils/roadRoute.js';
 
 const SIGNAL_HEX = {
   green: '#22c55e',
@@ -107,6 +113,7 @@ export default function CorridorMap({
   const markersLayerRef = useRef(null);
   const baseLayersRef = useRef([]);
   const fittedRouteKeyRef = useRef(null);
+  const [road, setRoad] = useState(null); // { key, geom } real-road geometry for the active route
   const isOnline = mapMode !== 'offline';
 
   const waypoints = activeRoute?.waypoints || ROUTE_WAYPOINTS;
@@ -131,6 +138,7 @@ export default function CorridorMap({
       zoomControl: true,
     });
 
+    map.attributionControl.addAttribution('Road routing &copy; OSRM / OpenStreetMap');
     routeLayerRef.current = L.layerGroup().addTo(map);
     markersLayerRef.current = L.layerGroup().addTo(map);
     leafletMapRef.current = map;
@@ -160,6 +168,22 @@ export default function CorridorMap({
     });
   }, [isOnline, mapMode]);
 
+  // Fetch the real-road shape for this route; straight lines remain the fallback
+  useEffect(() => {
+    if (!isOnline) return undefined;
+    let cancelled = false;
+    fetchRoadGeometry(roadRouteRequestPoints(activeRoute, waypoints)).then((geom) => {
+      if (!cancelled) setRoad(geom ? { key: routeKey, geom } : null);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOnline, routeKey]);
+
+  const roadGeom = road?.key === routeKey ? road.geom : null;
+  const routeLenM = activeRoute?.totalLengthM || waypoints[waypoints.length - 1]?.distanceM || 1;
+  const fractionOf = (distanceM) => Math.min(1, Math.max(0, distanceM / routeLenM));
+
   // Draw active route & traffic segments in Leaflet when activeRoute changes
   useEffect(() => {
     if (!isOnline || !leafletMapRef.current || !routeLayerRef.current) return;
@@ -168,16 +192,21 @@ export default function CorridorMap({
     layer.clearLayers();
 
     // Dark casing so the route stands out on satellite imagery
-    L.polyline(
-      waypoints.map((w) => w.latLng),
-      { color: '#000', weight: 11, opacity: 0.45, interactive: false }
-    ).addTo(layer);
+    L.polyline(roadGeom ? roadGeom.coords : waypoints.map((w) => w.latLng), {
+      color: '#000',
+      weight: 11,
+      opacity: 0.45,
+      interactive: false,
+    }).addTo(layer);
 
     for (let i = 0; i < waypoints.length - 1; i++) {
       const a = waypoints[i];
       const b = waypoints[i + 1];
       const segColor = TRAFFIC_HEX[a.traffic || 'clear'] || '#38bdf8';
-      L.polyline([a.latLng, b.latLng], {
+      const path = roadGeom
+        ? sliceByFraction(roadGeom, fractionOf(a.distanceM), fractionOf(b.distanceM))
+        : [a.latLng, b.latLng];
+      L.polyline(path, {
         color: segColor,
         weight: 6,
         opacity: 0.9,
@@ -186,10 +215,10 @@ export default function CorridorMap({
         .addTo(layer);
     }
 
-    const startWp = waypoints[0];
-    const endWp = waypoints[waypoints.length - 1];
-    if (startWp) {
-      L.circleMarker(startWp.latLng, {
+    const startLatLng = roadGeom ? roadGeom.coords[0] : waypoints[0]?.latLng;
+    const endLatLng = roadGeom ? roadGeom.coords[roadGeom.coords.length - 1] : waypoints[waypoints.length - 1]?.latLng;
+    if (startLatLng) {
+      L.circleMarker(startLatLng, {
         radius: 9,
         color: '#031524',
         fillColor: '#38bdf8',
@@ -198,8 +227,8 @@ export default function CorridorMap({
         .bindPopup(`<b>FROM:</b> ${activeRoute?.from || 'Start'}`)
         .addTo(layer);
     }
-    if (endWp) {
-      L.circleMarker(endWp.latLng, {
+    if (endLatLng) {
+      L.circleMarker(endLatLng, {
         radius: 9,
         color: '#031524',
         fillColor: '#22c55e',
@@ -210,9 +239,11 @@ export default function CorridorMap({
     }
 
     // Frame the route only when it changes, so the viewer can zoom and pan freely
-    if (waypoints.length >= 2 && fittedRouteKeyRef.current !== routeKey) {
-      fittedRouteKeyRef.current = routeKey;
-      const bounds = L.latLngBounds(waypoints.map((w) => w.latLng));
+    // (re-framed once more when the road shape arrives, since it can bulge past the waypoints)
+    const fitKey = `${routeKey}|${roadGeom ? 'road' : 'line'}`;
+    if (waypoints.length >= 2 && fittedRouteKeyRef.current !== fitKey) {
+      fittedRouteKeyRef.current = fitKey;
+      const bounds = L.latLngBounds(roadGeom ? roadGeom.coords : waypoints.map((w) => w.latLng));
       if (bounds.getNorthEast().distanceTo(bounds.getSouthWest()) < 500) {
         map.setView(bounds.getCenter(), 13); // degenerate route: avoid zooming to street level
       } else {
@@ -220,7 +251,7 @@ export default function CorridorMap({
         map.fitBounds(bounds.pad(0.45), { padding: [20, 20] });
       }
     }
-  }, [isOnline, routeKey]);
+  }, [isOnline, routeKey, roadGeom]);
 
   // Update dynamic signal & vehicle markers on Leaflet map
   useEffect(() => {
@@ -230,10 +261,11 @@ export default function CorridorMap({
 
     // Labelled markers so signals and vehicles are easy to tell apart on street/satellite
     signals.forEach((s) => {
-      if (!s.latLng) return;
+      const latLng = roadGeom ? pointAtFraction(roadGeom, fractionOf(s.distanceM)) : s.latLng;
+      if (!latLng) return;
       const hex = SIGNAL_HEX[s.color] || '#22c55e';
       const isNext = nextSignalId && s.junctionId === nextSignalId;
-      L.marker(s.latLng, {
+      L.marker(latLng, {
         zIndexOffset: 100,
         icon: L.divIcon({
           className: 'lf-marker',
@@ -246,10 +278,11 @@ export default function CorridorMap({
     });
 
     vehicles.forEach((v) => {
-      if (!v.position?.latLng) return;
+      const latLng = roadGeom ? pointAtFraction(roadGeom, v.progress) : v.position?.latLng;
+      if (!latLng) return;
       const color = v.isPrimary ? '#38bdf8' : v.isEmergency ? '#ef4444' : '#a78bfa';
       const status = v.waitingAtSignal ? 'STOP' : `${v.speedKmh}km/h`;
-      L.marker(v.position.latLng, {
+      L.marker(latLng, {
         zIndexOffset: v.isPrimary ? 1000 : 500,
         icon: L.divIcon({
           className: 'lf-marker',
@@ -260,7 +293,7 @@ export default function CorridorMap({
         .bindTooltip(`${v.callsign || v.id} (${v.speedKmh} km/h)`)
         .addTo(layer);
     });
-  }, [isOnline, signals, vehicles, nextSignalId]);
+  }, [isOnline, signals, vehicles, nextSignalId, roadGeom]);
 
   const routePointsAttr = waypoints.map((w) => `${w.svg.x},${w.svg.y}`).join(' ');
   const primary = vehicles.find((v) => v.isPrimary) || vehicles[0];
