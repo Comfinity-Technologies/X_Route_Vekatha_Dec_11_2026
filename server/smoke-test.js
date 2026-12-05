@@ -4,6 +4,7 @@ import { createApp } from './index.js';
 
 // Keep the smoke test offline and deterministic: no OSRM road-distance lookups
 process.env.ROAD_DISTANCE = 'off';
+process.env.DRIVERS_FILE = 'off'; // don't touch the real driver accounts file
 
 // Real-road rescaling keeps every progress fraction and renames KM-marked signals
 {
@@ -125,13 +126,60 @@ const server = app.listen(0, async () => {
     });
     assert.equal(earlyVerify.status, 401);
 
-    const goodLogin = await fetch(`${base}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'Aarav Rao', licenceNo: 'TN38-2022-0041205' }),
+    const post = (url, body) =>
+      fetch(`${base}${url}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+    // Login needs a registered licence...
+    const unknownLogin = await post('/api/auth/login', {
+      licenceNo: 'TN38-2022-0041205',
+      password: 'secret12',
+    });
+    assert.equal(unknownLogin.status, 401);
+
+    // ...sign-up creates it (and signs the driver in)
+    const driver = {
+      name: 'Sudheesh Villa',
+      licenceNo: 'TN38-2022-0041205',
+      phone: '98765 43210',
+      vehicleType: 'truck',
+      vehiclePlate: 'TN-38-AB-4120',
+      password: 'secret12',
+      confirmPassword: 'secret12',
+    };
+    const registerRes = await post('/api/auth/register', driver).then((r) => r.json());
+    assert.equal(registerRes.ok, true);
+    assert.equal(registerRes.user.name, 'Sudheesh Villa');
+    assert.equal('passwordHash' in registerRes.user, false);
+
+    // One account per licence
+    assert.equal((await post('/api/auth/register', { ...driver, name: 'Someone Else' })).status, 409);
+
+    // Wrong password is refused; a typed name can't override the account's name
+    assert.equal(
+      (await post('/api/auth/login', { licenceNo: driver.licenceNo, password: 'wrong-pass' })).status,
+      401
+    );
+    const goodLogin = await post('/api/auth/login', {
+      name: 'Impostor',
+      licenceNo: 'tn38 2022 0041205',
+      password: 'secret12',
     }).then((r) => r.json());
     assert.equal(goodLogin.ok, true);
     assert.equal(goodLogin.user.authenticated, true);
+    assert.equal(goodLogin.user.name, 'Sudheesh Villa');
+    assert.equal(goodLogin.user.vehicleType, 'truck');
+
+    // The seeded demo account still works for presentations
+    const demoLogin = await post('/api/auth/login', {
+      licenceNo: 'KA01-2021-0098412',
+      password: 'demo1234',
+    }).then((r) => r.json());
+    assert.equal(demoLogin.ok, true);
+    assert.equal(demoLogin.user.name, 'Aarav Rao');
 
     const verifiedRes = await fetch(`${base}/api/auth/verify`, {
       method: 'POST',

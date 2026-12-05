@@ -16,14 +16,21 @@ import {
   createInitialSimulationState,
   enrichVehicle,
   getSignalState as computeSignalState,
-  validateLicenceNo,
 } from '@shared/simulation.js';
 import { measureRoadDistance } from '@shared/roadRoute.js';
+import {
+  authenticateDriver,
+  createDriverRegistry,
+  publicProfile,
+  registerDriver,
+} from '@shared/auth.js';
 
 const STORAGE_KEY = 'vegatha_ibox_offline_state_v1';
 const MODE_KEY = 'vegatha_ibox_mode_v1';
+const DRIVERS_KEY = 'vegatha_ibox_drivers_v1';
 
 let offlineState = loadOfflineState();
+let offlineDrivers = loadOfflineDrivers();
 upgradeOfflineRoadDistance();
 let transportMode = localStorage.getItem(MODE_KEY) || 'auto'; // 'auto' | 'offline' | 'api'
 let activeConnection = 'checking'; // 'api' | 'offline' | 'checking'
@@ -56,6 +63,42 @@ function upgradeOfflineRoadDistance() {
     );
     persistOfflineState();
   });
+}
+
+// Offline mode keeps its own driver accounts in this browser
+function loadOfflineDrivers() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(DRIVERS_KEY) || 'null');
+    if (Array.isArray(parsed) && parsed.length) return parsed;
+  } catch {
+    // corrupted storage — start from the demo driver
+  }
+  return createDriverRegistry();
+}
+
+function persistOfflineDrivers() {
+  try {
+    localStorage.setItem(DRIVERS_KEY, JSON.stringify(offlineDrivers));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function signInOfflineDriver(account) {
+  offlineState.user = {
+    ...publicProfile(account),
+    authenticated: true,
+    verified: false,
+    verificationMethods: { otp: false, fingerprint: false, face: false, qr: false },
+  };
+  const primary = offlineState.fleet.find((v) => v.isPrimary);
+  if (primary) {
+    primary.driverName = account.name;
+    primary.plate = account.vehiclePlate;
+    if (VEHICLE_TYPES[account.vehicleType]) primary.vehicleType = account.vehicleType;
+  }
+  persistOfflineState();
+  return offlineState.user;
 }
 
 function persistOfflineState() {
@@ -292,31 +335,15 @@ export const iboxApi = {
     return withFallback(
       async () => (await apiFetch('/api/auth/login', { method: 'POST', body: JSON.stringify(payload) })).data,
       () => {
-        const licenceCheck = validateLicenceNo(
-          payload?.licenceNo !== undefined ? payload.licenceNo : offlineState.user.licenceNo
-        );
-        if (!licenceCheck.valid) {
-          return { ok: false, message: licenceCheck.reason };
-        }
-        Object.assign(offlineState.user, payload, {
-          licenceNo: licenceCheck.normalized,
-          authenticated: true,
-        });
-        const primary = offlineState.fleet.find((v) => v.isPrimary);
-        if (primary) {
-          if (payload.name) primary.driverName = payload.name;
-          if (payload.vehiclePlate) primary.plate = payload.vehiclePlate;
-          if (payload.vehicleType && VEHICLE_TYPES[payload.vehicleType]) {
-            primary.vehicleType = payload.vehicleType;
-          }
-        }
+        const result = authenticateDriver(offlineDrivers, payload?.licenceNo, payload?.password);
+        if (!result.ok) return { ok: false, message: result.message };
+        const user = signInOfflineDriver(result.account);
         pushOfflineNotification(
           'green',
           'Auth',
-          `Licensed driver ${offlineState.user.name} (${offlineState.user.licenceNo}) signed in (offline).`
+          `Licensed driver ${user.name} (${user.licenceNo}) signed in (offline).`
         );
-        persistOfflineState();
-        return { ok: true, simulated: true, user: offlineState.user };
+        return { ok: true, simulated: true, user };
       }
     );
   },
@@ -325,29 +352,12 @@ export const iboxApi = {
     return withFallback(
       async () => (await apiFetch('/api/auth/register', { method: 'POST', body: JSON.stringify(payload) })).data,
       () => {
-        const licenceCheck = validateLicenceNo(payload?.licenceNo);
-        if (!licenceCheck.valid) {
-          return { ok: false, message: licenceCheck.reason };
-        }
-        if (!String(payload?.name || '').trim()) {
-          return { ok: false, message: 'Driver full name is required.' };
-        }
-        offlineState.user = {
-          ...offlineState.user,
-          ...payload,
-          licenceNo: licenceCheck.normalized,
-          id: `USR-${Math.floor(200 + Math.random() * 799)}`,
-          authenticated: true,
-          verified: false,
-          verificationMethods: { otp: false, fingerprint: false, face: false, qr: false },
-        };
-        pushOfflineNotification(
-          'green',
-          'Auth',
-          `Licensed driver ${offlineState.user.name} registered (offline).`
-        );
-        persistOfflineState();
-        return { ok: true, simulated: true, user: offlineState.user };
+        const result = registerDriver(offlineDrivers, payload);
+        if (!result.ok) return { ok: false, message: result.message };
+        persistOfflineDrivers();
+        const user = signInOfflineDriver(result.account);
+        pushOfflineNotification('green', 'Auth', `Licensed driver ${user.name} registered (offline).`);
+        return { ok: true, simulated: true, user };
       }
     );
   },

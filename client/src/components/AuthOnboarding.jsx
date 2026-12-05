@@ -14,20 +14,26 @@ import {
 } from 'lucide-react';
 import { VEHICLE_TYPES } from '@shared/lockedData.js';
 import { validateLicenceNo } from '@shared/simulation.js';
+import { DEMO_PASSWORD } from '@shared/auth.js';
+
+const DEMO_LICENCE = 'KA01-2021-0098412';
 
 export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, onEnterDemo }) {
   const [mode, setMode] = useState('login'); // 'login' | 'register'
   const [step, setStep] = useState(user?.authenticated ? 2 : 1);
   const [form, setForm] = useState({
-    name: user?.name || 'Aarav Rao',
-    email: user?.email || 'aarav.rao@vegatha.demo',
-    phone: user?.phone || '+91 98450 11223',
-    vehicleType: user?.vehicleType || 'car',
-    vehiclePlate: user?.vehiclePlate || 'KA-01-VG-1001',
-    licenceNo: user?.licenceNo || 'KA01-2021-0098412',
-    emergencyContactName: user?.emergencyContactName || 'Priya Rao',
-    emergencyContactPhone: user?.emergencyContactPhone || '+91 98450 99887',
+    name: '',
+    email: '',
+    phone: '',
+    vehicleType: 'car',
+    vehiclePlate: '',
+    licenceNo: '',
+    password: '',
+    confirmPassword: '',
+    emergencyContactName: '',
+    emergencyContactPhone: '',
   });
+  const [submitting, setSubmitting] = useState(false);
   const [otpCode, setOtpCode] = useState('1234');
   const [authError, setAuthError] = useState('');
   const [verifyMsg, setVerifyMsg] = useState(null);
@@ -40,6 +46,10 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
   }, [user?.authenticated, step]);
 
   const licenceCheck = validateLicenceNo(form.licenceNo);
+  const field = (key) => ({
+    value: form[key],
+    onChange: (e) => setForm({ ...form, [key]: e.target.value }),
+  });
   const isAuthenticated = Boolean(user?.authenticated);
   const isVerified = Boolean(user?.verified);
   const canProceed = isAuthenticated && isVerified;
@@ -48,12 +58,30 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
   async function handleStep1Submit(e) {
     e.preventDefault();
     setAuthError('');
-    const res = mode === 'register' ? await onRegister(form) : await onLogin(form);
+    setSubmitting(true);
+    const res =
+      mode === 'register'
+        ? await onRegister(form)
+        : await onLogin({ licenceNo: form.licenceNo, password: form.password });
+    setSubmitting(false);
     if (!res?.ok) {
       setAuthError(res?.message || 'Please check your Driving Licence details.');
       return;
     }
+    setForm((f) => ({ ...f, password: '', confirmPassword: '' }));
     setStep(2);
+  }
+
+  function switchMode(next) {
+    setMode(next);
+    setAuthError('');
+    setForm((f) => ({ ...f, password: '', confirmPassword: '' }));
+  }
+
+  function useDemoAccount() {
+    setMode('login');
+    setAuthError('');
+    setForm((f) => ({ ...f, licenceNo: DEMO_LICENCE, password: DEMO_PASSWORD }));
   }
 
   async function runMockVerify(method) {
@@ -115,25 +143,21 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
               <button
                 type="button"
                 className={`seg-btn ${mode === 'login' ? 'active' : ''}`}
-                onClick={() => {
-                  setMode('login');
-                  setAuthError('');
-                }}
+                onClick={() => switchMode('login')}
               >
                 Login
               </button>
               <button
                 type="button"
                 className={`seg-btn ${mode === 'register' ? 'active' : ''}`}
-                onClick={() => {
-                  setMode('register');
-                  setAuthError('');
-                }}
+                onClick={() => switchMode('register')}
               >
                 Sign Up
               </button>
             </div>
-            <span className="muted">Simulated Demo Profile</span>
+            <button type="button" className="btn btn-sm" onClick={useDemoAccount}>
+              Use Demo Account
+            </button>
           </div>
 
           {authError && (
@@ -143,91 +167,114 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
           )}
 
           <form onSubmit={handleStep1Submit} className="list-stack" style={{ gap: 14 }}>
-            <div className="grid-equal" style={{ gap: 12 }}>
+            {mode === 'register' && (
+              <div className="grid-equal fade-in" style={{ gap: 12 }}>
+                <div>
+                  <label className="field-label">Full Name (as on licence)</label>
+                  <input className="input" required autoComplete="name" {...field('name')} />
+                </div>
+                <div>
+                  <label className="field-label">Mobile Number</label>
+                  <input
+                    className="input"
+                    required
+                    type="tel"
+                    autoComplete="tel"
+                    placeholder="98765 43210"
+                    {...field('phone')}
+                  />
+                </div>
+              </div>
+            )}
+
+            <div>
+              <label className="field-label">Driving Licence Number</label>
+              <input
+                className="input"
+                required
+                autoComplete="username"
+                placeholder="e.g. TN38-2022-0041205"
+                {...field('licenceNo')}
+              />
+              {form.licenceNo && (
+                <div
+                  style={{
+                    marginTop: 6,
+                    fontSize: 12,
+                    color: licenceCheck.valid ? '#86efac' : '#fca5a5',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                  }}
+                >
+                  {licenceCheck.valid ? <CheckCircle2 size={13} /> : <AlertTriangle size={13} />}
+                  {licenceCheck.valid ? 'Licence format looks valid.' : licenceCheck.reason}
+                </div>
+              )}
+            </div>
+
+            <div className={mode === 'register' ? 'grid-equal' : ''} style={{ gap: 12 }}>
               <div>
-                <label className="field-label">Driver Name</label>
+                <label className="field-label">Password</label>
                 <input
                   className="input"
                   required
-                  value={form.name}
-                  onChange={(e) => setForm({ ...form, name: e.target.value })}
+                  type="password"
+                  minLength={6}
+                  autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+                  {...field('password')}
                 />
               </div>
-              <div>
-                <label className="field-label">Vehicle Type</label>
-                <select
-                  className="select"
-                  value={form.vehicleType}
-                  onChange={(e) => setForm({ ...form, vehicleType: e.target.value })}
-                >
-                  {Object.values(VEHICLE_TYPES).map((vt) => (
-                    <option key={vt.id} value={vt.id}>
-                      {vt.label} ({vt.speedLimitKmh} km/h limit)
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div>
-              <label className="field-label">Driving Licence Number (Required)</label>
-              <input
-                className="input"
-                value={form.licenceNo}
-                onChange={(e) => setForm({ ...form, licenceNo: e.target.value })}
-                placeholder="e.g. TN38-2022-0041205 or KA01-2021-0098412"
-              />
-              <div
-                style={{
-                  marginTop: 6,
-                  fontSize: 12,
-                  color: licenceCheck.valid ? '#86efac' : '#fca5a5',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6,
-                }}
-              >
-                {licenceCheck.valid ? <CheckCircle2 size={13} /> : <AlertTriangle size={13} />}
-                {licenceCheck.reason}
-              </div>
+              {mode === 'register' && (
+                <div>
+                  <label className="field-label">Confirm Password</label>
+                  <input
+                    className="input"
+                    required
+                    type="password"
+                    minLength={6}
+                    autoComplete="new-password"
+                    {...field('confirmPassword')}
+                  />
+                </div>
+              )}
             </div>
 
             {mode === 'register' && (
               <div className="list-stack fade-in" style={{ gap: 12 }}>
                 <div className="grid-equal" style={{ gap: 12 }}>
                   <div>
-                    <label className="field-label">Email</label>
-                    <input
-                      className="input"
-                      value={form.email}
-                      onChange={(e) => setForm({ ...form, email: e.target.value })}
-                    />
+                    <label className="field-label">Vehicle Type</label>
+                    <select className="select" {...field('vehicleType')}>
+                      {Object.values(VEHICLE_TYPES).map((vt) => (
+                        <option key={vt.id} value={vt.id}>
+                          {vt.label} ({vt.speedLimitKmh} km/h limit)
+                        </option>
+                      ))}
+                    </select>
                   </div>
                   <div>
-                    <label className="field-label">Vehicle Plate</label>
+                    <label className="field-label">Vehicle Number Plate</label>
                     <input
                       className="input"
-                      value={form.vehiclePlate}
-                      onChange={(e) => setForm({ ...form, vehiclePlate: e.target.value })}
+                      required
+                      placeholder="KL-09-AB-1234"
+                      {...field('vehiclePlate')}
                     />
                   </div>
                 </div>
+                <div>
+                  <label className="field-label">Email (optional)</label>
+                  <input className="input" type="email" autoComplete="email" {...field('email')} />
+                </div>
                 <div className="grid-equal" style={{ gap: 12 }}>
                   <div>
-                    <label className="field-label">Emergency Contact Name</label>
-                    <input
-                      className="input"
-                      value={form.emergencyContactName}
-                      onChange={(e) => setForm({ ...form, emergencyContactName: e.target.value })}
-                    />
+                    <label className="field-label">Emergency Contact Name (optional)</label>
+                    <input className="input" {...field('emergencyContactName')} />
                   </div>
                   <div>
-                    <label className="field-label">Emergency Contact Phone</label>
-                    <input
-                      className="input"
-                      value={form.emergencyContactPhone}
-                      onChange={(e) => setForm({ ...form, emergencyContactPhone: e.target.value })}
-                    />
+                    <label className="field-label">Emergency Contact Mobile (optional)</label>
+                    <input className="input" type="tel" {...field('emergencyContactPhone')} />
                   </div>
                 </div>
               </div>
@@ -237,9 +284,9 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
               type="submit"
               className="btn btn-primary"
               style={{ width: '100%', padding: '12px 16px' }}
-              disabled={!licenceCheck.valid}
+              disabled={!licenceCheck.valid || submitting}
             >
-              {mode === 'login' ? 'Continue to Verification' : 'Create Account & Verify'}
+              {mode === 'login' ? 'Log In & Verify' : 'Create Account & Verify'}
               <ArrowRight size={16} />
             </button>
           </form>

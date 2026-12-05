@@ -24,6 +24,12 @@ import {
   validateLicenceNo,
 } from '../shared/simulation.js';
 import { measureRoadDistance } from '../shared/roadRoute.js';
+import {
+  authenticateDriver,
+  createDriverRegistry,
+  publicProfile,
+  registerDriver,
+} from '../shared/auth.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -34,6 +40,47 @@ export function createApp() {
   app.use(express.json());
 
   let simState = createInitialSimulationState();
+
+  // Registered drivers persist across restarts (and demo resets) in a JSON file.
+  // DRIVERS_FILE=off keeps them in memory only (used by the smoke test).
+  const driversFile =
+    process.env.DRIVERS_FILE === 'off'
+      ? null
+      : process.env.DRIVERS_FILE || path.resolve(__dirname, 'data/drivers.json');
+  let drivers = createDriverRegistry();
+  if (driversFile && fs.existsSync(driversFile)) {
+    try {
+      drivers = JSON.parse(fs.readFileSync(driversFile, 'utf8'));
+    } catch (err) {
+      console.warn(`Could not read ${driversFile}; starting with the demo driver only.`, err.message);
+    }
+  }
+  function saveDrivers() {
+    if (!driversFile) return;
+    try {
+      fs.mkdirSync(path.dirname(driversFile), { recursive: true });
+      fs.writeFileSync(driversFile, JSON.stringify(drivers, null, 2));
+    } catch (err) {
+      console.warn(`Could not save drivers to ${driversFile}:`, err.message);
+    }
+  }
+
+  // Start a session for an account: profile from the account, verification still pending
+  function signInDriver(account) {
+    simState.user = {
+      ...publicProfile(account),
+      authenticated: true,
+      verified: false,
+      verificationMethods: { otp: false, fingerprint: false, face: false, qr: false },
+    };
+    const primary = getPrimaryVehicle();
+    if (primary) {
+      primary.driverName = account.name;
+      primary.plate = account.vehiclePlate;
+      if (VEHICLE_TYPES[account.vehicleType]) primary.vehicleType = account.vehicleType;
+    }
+    return simState.user;
+  }
 
   // Swap the route's estimated length for its real driving distance once OSRM answers.
   // Runs in the background: the route is usable immediately and upgrades in place.
@@ -94,80 +141,25 @@ export function createApp() {
   });
 
   app.post('/api/auth/login', (req, res) => {
-    const {
-      email,
-      name,
-      phone,
-      vehicleType,
-      vehiclePlate,
-      licenceNo,
-      emergencyContactName,
-      emergencyContactPhone,
-    } = req.body || {};
-
-    const licenceToCheck = licenceNo !== undefined ? licenceNo : simState.user.licenceNo;
-    const licenceCheck = validateLicenceNo(licenceToCheck);
-    if (!licenceCheck.valid) {
-      return res.status(400).json({ ok: false, message: licenceCheck.reason });
+    const { licenceNo, password } = req.body || {};
+    const result = authenticateDriver(drivers, licenceNo, password);
+    if (!result.ok) {
+      return res.status(result.status).json({ ok: false, message: result.message });
     }
-
-    if (name) simState.user.name = String(name);
-    if (email) simState.user.email = String(email);
-    if (phone) simState.user.phone = String(phone);
-    if (vehicleType && VEHICLE_TYPES[vehicleType]) {
-      simState.user.vehicleType = vehicleType;
-      const primary = getPrimaryVehicle();
-      if (primary) primary.vehicleType = vehicleType;
-    }
-    if (vehiclePlate) {
-      simState.user.vehiclePlate = String(vehiclePlate);
-      const primary = getPrimaryVehicle();
-      if (primary) primary.plate = String(vehiclePlate);
-    }
-    simState.user.licenceNo = licenceCheck.normalized;
-    if (emergencyContactName) simState.user.emergencyContactName = String(emergencyContactName);
-    if (emergencyContactPhone) simState.user.emergencyContactPhone = String(emergencyContactPhone);
-    simState.user.authenticated = true;
-
-    pushNotification(
-      'green',
-      'Auth',
-      `Licensed driver ${simState.user.name} (${simState.user.licenceNo}) signed in.`
-    );
-    res.json({ ok: true, simulated: true, user: simState.user });
+    const user = signInDriver(result.account);
+    pushNotification('green', 'Auth', `Licensed driver ${user.name} (${user.licenceNo}) signed in.`);
+    res.json({ ok: true, simulated: true, user });
   });
 
   app.post('/api/auth/register', (req, res) => {
-    const payload = req.body || {};
-    const licenceCheck = validateLicenceNo(payload.licenceNo);
-    if (!licenceCheck.valid) {
-      return res.status(400).json({ ok: false, message: licenceCheck.reason });
+    const result = registerDriver(drivers, req.body || {});
+    if (!result.ok) {
+      return res.status(result.status).json({ ok: false, message: result.message });
     }
-    if (!String(payload.name || '').trim()) {
-      return res.status(400).json({ ok: false, message: 'Driver full name is required.' });
-    }
-
-    simState.user = {
-      ...simState.user,
-      ...payload,
-      licenceNo: licenceCheck.normalized,
-      id: `USR-${Math.floor(200 + Math.random() * 799)}`,
-      authenticated: true,
-      verified: false,
-      verificationMethods: { otp: false, fingerprint: false, face: false, qr: false },
-    };
-    const primary = getPrimaryVehicle();
-    if (primary) {
-      if (payload.name) primary.driverName = payload.name;
-      if (payload.vehiclePlate) primary.plate = payload.vehiclePlate;
-      if (payload.vehicleType && VEHICLE_TYPES[payload.vehicleType]) primary.vehicleType = payload.vehicleType;
-    }
-    pushNotification(
-      'green',
-      'Auth',
-      `New licensed driver registered: ${simState.user.name} (${simState.user.licenceNo}).`
-    );
-    res.json({ ok: true, simulated: true, user: simState.user });
+    saveDrivers();
+    const user = signInDriver(result.account);
+    pushNotification('green', 'Auth', `New licensed driver registered: ${user.name} (${user.licenceNo}).`);
+    res.json({ ok: true, simulated: true, user });
   });
 
   app.post('/api/auth/verify', (req, res) => {
