@@ -218,7 +218,7 @@ export default function HomeAndMapPanel({
   const [navigateToken, setNavigateToken] = useState(0); // bumps to put the map into navigation
   const [sideTab, setSideTab] = useState('signals'); // 'signals' | 'traffic' | 'v2v'
   const [v2vOpen, setV2vOpen] = useState(false); // phones: the V2V sheet over the map
-  const [placeFilter, setPlaceFilter] = useState(null); // category chip picked: only those places
+  const [placeFilter, setPlaceFilter] = useState([]); // category chips picked (several at once): only those places
   // Google Maps' three screens: browse the map, look at a route, drive it
   const [stage, setStage] = useState('explore'); // 'explore' | 'preview' | 'nav'
   const [travelMode, setTravelMode] = useState(() =>
@@ -228,6 +228,7 @@ export default function HomeAndMapPanel({
   const [following, setFollowing] = useState(false);
   const [recentreToken, setRecentreToken] = useState(0);
   const [overviewToken, setOverviewToken] = useState(0);
+  const [focusSignal, setFocusSignal] = useState(null); // { id, token }: show that signal on the map
   const [listening, setListening] = useState(null); // null | { text, error }
   const [planError, setPlanError] = useState(null);
   const [showSteps, setShowSteps] = useState(false);
@@ -542,8 +543,9 @@ export default function HomeAndMapPanel({
     return (primary?.progress || 0) > 0.5 ? activeRoute.to : activeRoute.from;
   }
 
+  // Each chip switches its kind on or off; the others stay as they are
   function searchCategory(cat) {
-    setPlaceFilter((f) => (f === cat.id ? null : cat.id));
+    setPlaceFilter((f) => (f.includes(cat.id) ? f.filter((id) => id !== cat.id) : [...f, cat.id]));
   }
 
   // "Directions" on a place's map popup: from the phone (real GPS) or from the car
@@ -946,6 +948,7 @@ export default function HomeAndMapPanel({
           placeFilter={placeFilter}
           onPlaceDirections={directionsToPlace}
           onMapClick={handleMapClick}
+          focusSignal={focusSignal}
           fitBottomPx={sheetCoverPx}
           headingUp={headingUp}
           etaLabel={isPreview ? formatDuration(chosenMode.sec) : null}
@@ -979,6 +982,7 @@ export default function HomeAndMapPanel({
               setSheetSnap('half');
             }}
             v2vBadge={openHazards}
+            onPeekSignal={(s) => setFocusSignal({ id: s.junctionId, token: Date.now() })}
             onSafe={onResolveSOS}
             signalAdvisory={adminControls?.signalAdvisory !== false}
             hazardAlerts={hazardAlerts}
@@ -1183,9 +1187,9 @@ export default function HomeAndMapPanel({
                   <button
                     key={c.id}
                     type="button"
-                    className={`cat-chip${placeFilter === c.id ? ' active' : ''}`}
+                    className={`cat-chip${placeFilter.includes(c.id) ? ' active' : ''}`}
                     onClick={() => searchCategory(c)}
-                    aria-pressed={placeFilter === c.id}
+                    aria-pressed={placeFilter.includes(c.id)}
                   >
                     <c.Icon size={16} />
                     {c.label}

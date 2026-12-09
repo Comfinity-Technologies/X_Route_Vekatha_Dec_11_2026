@@ -20,7 +20,7 @@ import {
   wantsRealSignals,
 } from '@shared/simulation.js';
 import { fetchRoadSignals, measureRoadDistance } from '@shared/roadRoute.js';
-import { buildRouteDefinitionAnywhere } from '@shared/geocode.js';
+import { buildRouteDefinitionAnywhere, suggestPlaces } from '@shared/geocode.js';
 import {
   authenticateDriver,
   createDriverRegistry,
@@ -752,6 +752,22 @@ export const iboxApi = {
   },
 
   // { kind: 'update' | 'lookingfor' | 'seen', text, image (data URL), replyTo, latLng }
+  /** Place suggestions for a search box: through the server (it holds the API key); offline, straight from the free services. */
+  async suggestPlaces(query, { near, signal } = {}) {
+    const params = new URLSearchParams({ q: query });
+    if (near) {
+      params.set('lat', String(near[0]));
+      params.set('lon', String(near[1]));
+    }
+    try {
+      const res = await fetch(`/api/places/suggest?${params}`, { signal, headers: { 'X-Vegatha-Car': CAR_ID } });
+      if (res.ok) return (await res.json()).results || [];
+    } catch {
+      if (signal?.aborted) return [];
+    }
+    return suggestPlaces(query, { near, signal });
+  },
+
   async sendChat(payload) {
     const res = await apiFetch('/api/chat', { method: 'POST', body: JSON.stringify(payload), timeoutMs: 20000 });
     return res.data;

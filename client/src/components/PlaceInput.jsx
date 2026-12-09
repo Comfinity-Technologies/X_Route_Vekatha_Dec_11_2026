@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { Building2, Bus, Fuel, Hospital, Landmark, LocateFixed, MapPin, Search, Train, Utensils } from 'lucide-react';
-import { suggestPlaces } from '@shared/geocode.js';
+import { iboxApi } from '../services/iboxApi.js';
 
 const KIND_ICONS = {
   bus_station: Bus,
@@ -59,12 +59,12 @@ export default function PlaceInput({ value, onChange, onPick, onFocus, near, pla
     const controller = new AbortController();
     setLoading(true);
     const timer = setTimeout(async () => {
-      const found = await suggestPlaces(q, { near, signal: controller.signal });
+      const found = await iboxApi.suggestPlaces(q, { near, signal: controller.signal });
       if (controller.signal.aborted) return;
       setItems(found);
       setActive(-1);
       setLoading(false);
-    }, 250);
+    }, 400); // wait for a pause in typing (Nominatim, the fallback, allows ~1 request a second)
     return () => {
       clearTimeout(timer);
       controller.abort();

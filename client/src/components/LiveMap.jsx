@@ -102,7 +102,9 @@ const byKind = (field, fallback) => [
   ...Object.entries(PLACE_KINDS).flatMap(([id, k]) => [id, k[field]]),
   fallback,
 ];
-const placesFilter = (kind) => (kind ? ['==', PLACE_KIND, kind] : ['!=', PLACE_KIND, '']);
+// Only the picked kinds (several at once), or every kind when none is picked
+const placesFilter = (kinds) =>
+  kinds?.length ? ['match', PLACE_KIND, kinds, true, false] : ['!=', PLACE_KIND, ''];
 const POI_NAME = ['coalesce', ['get', 'name_en'], ['get', 'name'], ''];
 
 // PLACE_KIND, for a tapped feature
@@ -113,6 +115,9 @@ function placeKindOf({ class: cls, subclass }) {
   if (cls === 'lodging') return 'hotel';
   return PLACE_KINDS[cls] ? cls : '';
 }
+
+const escapeHtml = (text) =>
+  String(text ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
 const ll = (p) => [p[1], p[0]]; // our [lat, lng] → MapLibre's [lng, lat]
 const lineFeature = (coords, props = {}) => ({
@@ -187,9 +192,10 @@ export default function LiveMap({
   onRoadGeometry,
   onBearingChange,
   gpsPosition = null,
-  placeFilter = null, // a PLACE_KINDS id: only that kind of place; null shows them all
+  placeFilter = [], // PLACE_KINDS ids picked with the chips: only those places; none = all of them
   onPlaceDirections, // ({ name, kind, latLng }) from a place's popup
   onMapClick, // ([lat, lng]) a tap on the map itself, e.g. to choose a route's start
+  focusSignal = null, // { id, token }: fly to that signal (the car keeps driving; Re-centre comes back)
 }) {
   const boxRef = useRef(null);
   const mapRef = useRef(null);
@@ -201,6 +207,7 @@ export default function LiveMap({
   const [layersOpen, setLayersOpen] = useState(false);
   const [bearing, setBearing] = useState(0);
   const [tilted, setTilted] = useState(false);
+  const [focusedId, setFocusedId] = useState(null); // signal just shown: highlighted with its name
 
   const markersRef = useRef({ vehicles: new Map(), signals: new Map(), hazards: new Map(), sos: new Map(), ends: [], eta: null });
   const animRef = useRef(new Map()); // vehicle id → { from, to, start, dir, fromLatLng, toLatLng, shown }
@@ -418,18 +425,19 @@ export default function LiveMap({
     });
   }
 
-  // A category chip: only that kind of place, zoomed in close enough for them to show
+  // Category chips: only the picked kinds of place, zoomed in close enough for them to show
+  const placeKey = placeFilter.join(',');
   useEffect(() => {
     const map = mapRef.current;
     if (!ready || !map) return;
     map.setFilter('places-dot', placesFilter(placeFilter));
     map.setFilter('places-icon', placesFilter(placeFilter));
-    if (placeFilter && map.getZoom() < PLACES_MIN_ZOOM + 0.5) {
+    if (placeFilter.length && map.getZoom() < PLACES_MIN_ZOOM + 0.5) {
       setFollow(false);
       const centre = gpsPosition || primaryPosition();
       map.easeTo({ center: centre ? ll(centre) : map.getCenter(), zoom: 15, duration: 900 });
     }
-  }, [ready, placeFilter]);
+  }, [ready, placeKey]);
 
   useEffect(() => {
     onBearingChange?.(bearing);
@@ -734,7 +742,10 @@ export default function LiveMap({
       if (!latLng) return;
       live.add(s.junctionId);
       const isNext = s.junctionId === nextSignalId;
-      const html = `<span class="gm-lamp"></span>${isNext ? `<span class="gm-sig-t">${s.remainingSec}s</span>` : ''}`;
+      const focused = s.junctionId === focusedId;
+      const html = `<span class="gm-lamp"></span>${isNext || focused ? `<span class="gm-sig-t">${s.remainingSec}s</span>` : ''}${
+        focused ? `<span class="gm-sig-name">${escapeHtml(s.name)}</span>` : ''
+      }`;
       let entry = store.get(s.junctionId);
       if (!entry) {
         // MapLibre puts its own classes on the marker element, so styling goes on a child
@@ -746,7 +757,7 @@ export default function LiveMap({
       } else {
         entry.marker.setLngLat(ll(latLng));
       }
-      entry.el.className = `gm-signal c-${s.color}${isNext ? ' next' : ''}`;
+      entry.el.className = `gm-signal c-${s.color}${isNext ? ' next' : ''}${focused ? ' focused' : ''}`;
       if (entry.html !== html) {
         entry.el.innerHTML = html;
         entry.html = html;
@@ -759,7 +770,30 @@ export default function LiveMap({
         store.delete(id);
       }
     }
-  }, [ready, signals, nextSignalId, roadGeom]);
+  }, [ready, signals, nextSignalId, roadGeom, focusedId]);
+
+  // A signal picked in the navigation list: look at it and its surroundings, top-down
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map || !focusSignal) return undefined;
+    const s = signals.find((sig) => sig.junctionId === focusSignal.id);
+    const latLng = s && (roadGeom ? pointAtFraction(roadGeom, Math.min(1, s.distanceM / routeLenM)) : s.latLng);
+    if (!latLng) return undefined;
+    setFollow(false); // the car drives on; Re-centre brings the camera back
+    cameraBusyUntilRef.current = performance.now() + 1200;
+    const h = map.getContainer().clientHeight;
+    map.easeTo({
+      center: ll(latLng),
+      zoom: 17,
+      pitch: 0,
+      bearing: 0,
+      padding: { top: Math.min(190, h * 0.3), bottom: 120, left: 0, right: 0 },
+      duration: 1000,
+    });
+    setFocusedId(s.junctionId);
+    const timer = setTimeout(() => setFocusedId(null), 10000);
+    return () => clearTimeout(timer);
+  }, [ready, focusSignal?.token]);
 
   useEffect(() => {
     const map = mapRef.current;

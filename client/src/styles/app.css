@@ -3118,6 +3118,22 @@ label.btn.disabled {
   height: 14px;
 }
 
+/* A signal picked in the navigation list: bigger, with its name */
+.gm-signal.focused {
+  padding: 5px 10px 5px 5px;
+  border: 2.5px solid var(--lamp, #1e9e4a);
+  transform: scale(1.15);
+  box-shadow: 0 0 0 6px rgba(26, 115, 232, 0.25), 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+.gm-sig-name {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
 /* Hazards reported by other drivers: Google's round amber incident marker */
 .gm-hazard {
   display: grid;
@@ -3570,9 +3586,25 @@ label.btn.disabled {
   display: flex;
   align-items: flex-start;
   gap: 10px;
+  width: 100%;
   padding: 8px 10px;
   border-radius: 12px;
   border: 1px solid var(--border);
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.nav-signal-row > div {
+  flex: 1;
+}
+
+.nav-signal-go {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--teal);
 }
 
 .nav-signal-row .signal-lamp {

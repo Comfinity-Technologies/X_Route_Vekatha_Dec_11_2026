@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
+  MapPin,
   MessageCircle,
   Navigation,
   Radio,
@@ -81,6 +82,7 @@ export default function NavigationOverlay({
   onSafe,
   chatUnread = 0,
   onOpenV2V, // V2V panel over the drive: message other drivers without leaving navigation
+  onPeekSignal, // (signal) show that signal and its surroundings on the map; the drive carries on
   v2vBadge = 0,
   onOpenChat,
   hazardAlerts = [],
@@ -405,7 +407,16 @@ export default function NavigationOverlay({
           ) : (
             <div className="nav-signal-list">
               {upcomingSignals.map((s, i) => (
-                <div key={s.junctionId} className={`nav-signal-row${i === 0 ? ' next' : ''}`}>
+                <button
+                  type="button"
+                  key={s.junctionId}
+                  className={`nav-signal-row${i === 0 ? ' next' : ''}`}
+                  onClick={() => {
+                    setPanel(null); // out of the way, so the signal's surroundings show
+                    onPeekSignal?.(s);
+                  }}
+                  title="Show this signal on the map"
+                >
                   <span className={`signal-lamp ${s.curColor}`} />
                   <div style={{ minWidth: 0 }}>
                     <div className="nav-signal-name">{s.name}</div>
@@ -418,7 +429,8 @@ export default function NavigationOverlay({
                       </div>
                     )}
                   </div>
-                </div>
+                  <MapPin size={16} className="nav-signal-go" />
+                </button>
               ))}
             </div>
           )}

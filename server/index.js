@@ -39,7 +39,7 @@ import {
   pointAtFraction,
   projectOntoRoad,
 } from '../shared/roadRoute.js';
-import { buildRouteDefinitionAnywhere, geocodePlace, validLatLng } from '../shared/geocode.js';
+import { buildRouteDefinitionAnywhere, geocodePlace, suggestPlaces, validLatLng } from '../shared/geocode.js';
 import { useLookupStore } from '../shared/lookupCache.js';
 import { createFileStore } from './fileStore.js';
 import { preloadMainRoutes } from './mainRoutes.js';
@@ -54,6 +54,13 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// Private settings (API keys) from the project's .env file, when there is one
+try {
+  process.loadEnvFile(path.resolve(__dirname, '../.env'));
+} catch {
+  // no .env: everything has a fallback
+}
 
 export function createApp() {
   const app = express();
@@ -410,6 +417,14 @@ export function createApp() {
       uptimeSec: Math.round(process.uptime()),
     });
   });
+
+  // --- Place suggestions while typing: the API key stays here, never in the app ---
+  app.get('/api/places/suggest', safe(async (req, res) => {
+    const q = String(req.query.q || '').slice(0, 120);
+    const near = validLatLng([req.query.lat, req.query.lon]);
+    const results = await suggestPlaces(q, { near, geoapifyKey: process.env.GEOAPIFY_KEY });
+    res.json({ ok: true, results });
+  }));
 
   // --- Modules 1 & 2: Auth & Mock Verification ---
   app.get('/api/auth/session', (req, res) => {

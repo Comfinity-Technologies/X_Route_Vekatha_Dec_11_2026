@@ -199,9 +199,10 @@ export default function CorridorMap({
   onFollowChange,
   onRoadGeometry,
   gpsPosition = null, // real GPS fix off the route: show the car there, not on the road
-  placeFilter = null, // street map: only this kind of place (petrol, hospital...); null = all
+  placeFilter = [], // street map: only these kinds of place (petrol, hospital...); none = all
   onPlaceDirections,
   onMapClick,
+  focusSignal = null,
 }) {
   const isFull = variant === 'full';
   const [mapMode, setMapMode] = useState(isFull ? 'osm' : 'offline'); // 'offline' | 'osm' | 'satellite'
@@ -623,6 +624,7 @@ export default function CorridorMap({
           placeFilter={placeFilter}
           onPlaceDirections={onPlaceDirections}
           onMapClick={onMapClick}
+          focusSignal={focusSignal}
         />
       </div>
     );
