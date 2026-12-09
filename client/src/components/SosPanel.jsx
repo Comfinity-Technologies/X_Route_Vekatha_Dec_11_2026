@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Ambulance, BellRing, Flame, PhoneCall, ShieldAlert, Siren } from 'lucide-react';
+import { Ambulance, BellRing, Car, Flame, MapPin, PhoneCall, ShieldAlert, Siren } from 'lucide-react';
 import { playSirenBurst } from '../utils/sound.js';
 
 export default function SosPanel({
@@ -8,12 +8,13 @@ export default function SosPanel({
   onTriggerSOS,
   onResolveSOS,
 }) {
-  const [reason, setReason] = useState('Medical / roadside emergency on Smart Corridor');
+  const [reason, setReason] = useState('Medical / roadside emergency');
   const [ambulancePriority, setAmbulancePriority] = useState(true);
 
   const sosState = sosData?.sosState || { active: false };
   const contact = sosData?.emergencyContact || {};
   const services = sosData?.emergencyServices || [];
+  const responders = sosState.responders || [];
 
   async function handleTrigger() {
     playSirenBurst(muted);
@@ -27,22 +28,22 @@ export default function SosPanel({
         <div className="card-header">
           <h2 className="card-title">
             <Siren size={18} color="#ef4444" />
-            SOS &amp; Emergency Dispatch
+            Emergency SOS
           </h2>
           <span className={`pill ${sosState.active ? 'red' : 'green'}`}>
-            {sosState.active ? 'EMERGENCY ACTIVE' : 'STANDBY'}
+            {sosState.active ? 'SOS on' : 'Ready'}
           </span>
         </div>
 
         <p className="muted" style={{ marginTop: 0 }}>
-          Pressing SOS triggers an audible &amp; visual alarm, notifies your emergency contact,
-          stops vehicle motion, and can activate <strong>Ambulance Priority Corridor</strong>{' '}
-          (turning corridor signals green for emergency clearance).
+          Press SOS if you are in danger or your vehicle has broken down. We sound an alarm, tell your
+          emergency contact, stop the vehicle and show your location to other Vegatha drivers nearby so
+          they can come to help. Ambulance priority turns the traffic signals green for the ambulance.
         </p>
 
         <div className="list-stack" style={{ marginBottom: 14 }}>
           <div>
-            <label className="field-label">Emergency Reason / Preset</label>
+            <label className="field-label">What happened?</label>
             <input
               className="input"
               value={reason}
@@ -51,28 +52,28 @@ export default function SosPanel({
           </div>
 
           <div className="row-between">
-            <span className="muted">Activate Ambulance Priority Signal Corridor</span>
+            <span className="muted">Ambulance priority (green signals)</span>
             <button
               type="button"
               className={`toggle-btn ${ambulancePriority ? 'on' : 'off'}`}
               onClick={() => setAmbulancePriority((v) => !v)}
             >
-              {ambulancePriority ? 'YES — Clear Signals' : 'NO'}
+              {ambulancePriority ? 'On' : 'Off'}
             </button>
           </div>
         </div>
 
         {!sosState.active ? (
           <button type="button" className="sos-big-btn" onClick={handleTrigger}>
-            🚨 TRIGGER SOS EMERGENCY ALARM
+            🚨 SEND SOS
           </button>
         ) : (
           <div className="list-stack">
             <button type="button" className="sos-big-btn active" onClick={handleTrigger}>
-              🚨 SOS ALARM ACTIVE — RE-PING DISPATCH
+              🚨 SOS IS ON — SEND AGAIN
             </button>
             <button type="button" className="btn btn-success" onClick={onResolveSOS}>
-              Clear SOS &amp; Restore Normal Signals
+              I'm safe now — turn off SOS
             </button>
           </div>
         )}
@@ -82,14 +83,40 @@ export default function SosPanel({
             <div>
               <div style={{ fontWeight: 800, display: 'flex', alignItems: 'center', gap: 6 }}>
                 <BellRing size={16} />
-                Emergency Contact Notified ({sosState.triggeredAt})
+                Help is on the way (since {sosState.triggeredAt})
               </div>
-              <div className="muted" style={{ color: '#fee2e2', marginTop: 3 }}>
-                SMS + Live Corridor Pin sent to <strong>{contact.name}</strong> ({contact.phone}).
-                {sosState.ambulancePriorityActive
-                  ? ' Ambulance priority green wave is active across J1–J4.'
-                  : ''}
+              <div className="muted" style={{ color: 'var(--text)', marginTop: 3 }}>
+                Your location was sent to <strong>{contact.name}</strong> ({contact.phone}).
+                {sosState.ambulancePriorityActive ? ' Signals ahead are being turned green for the ambulance.' : ''}
               </div>
+            </div>
+          </div>
+        )}
+
+        {sosState.active && (
+          <div className="banner amber" style={{ marginTop: 14, marginBottom: 0 }}>
+            <div>
+              <div style={{ fontWeight: 800, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <MapPin size={16} />
+                {sosState.latLng ? 'Shown on other drivers’ maps' : 'Sharing needs the live server connection'}
+              </div>
+              {responders.length > 0 ? (
+                <div className="list-stack" style={{ marginTop: 6, gap: 4 }}>
+                  {responders.map((r) => (
+                    <div key={`${r.name}-${r.at}`} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <Car size={14} />
+                      <strong>{r.name}</strong>
+                      <span className="muted">is on the way (since {r.at})</span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                sosState.latLng && (
+                  <div className="muted" style={{ color: 'var(--text)', marginTop: 3 }}>
+                    Waiting for a nearby driver to respond…
+                  </div>
+                )
+              )}
             </div>
           </div>
         )}
@@ -100,9 +127,8 @@ export default function SosPanel({
         <div className="card-header">
           <h2 className="card-title">
             <PhoneCall size={18} />
-            Nearest Emergency Units (Simulated List)
+            Nearest emergency services
           </h2>
-          <span className="pill sim">Fake List</span>
         </div>
 
         <div className="list-stack">
@@ -129,8 +155,8 @@ export default function SosPanel({
 
           <div className="banner amber" style={{ marginTop: 6, marginBottom: 0 }}>
             <div>
-              <div style={{ fontWeight: 700 }}>Primary Emergency Contact</div>
-              <div className="muted" style={{ color: '#fef3c7' }}>
+              <div style={{ fontWeight: 700 }}>Your emergency contact</div>
+              <div className="muted" style={{ color: 'var(--text)' }}>
                 {contact.name} • {contact.phone}
               </div>
             </div>

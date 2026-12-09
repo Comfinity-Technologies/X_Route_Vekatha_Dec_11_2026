@@ -15,12 +15,14 @@ export default defineConfig({
   },
   server: {
     port: 5173,
+    host: true, // reachable from other laptops on the same Wi-Fi (V2V demo)
     fs: {
       allow: [path.resolve(__dirname, '..')],
     },
     proxy: {
       '/api': {
-        target: 'http://localhost:4000',
+        // Same PORT as the API server (npm run dev:server), 4000 by default
+        target: `http://localhost:${process.env.PORT || 4000}`,
         changeOrigin: true,
       },
     },

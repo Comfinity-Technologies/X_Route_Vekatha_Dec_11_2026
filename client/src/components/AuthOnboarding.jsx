@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   BadgeCheck,
+  Camera,
   CheckCircle2,
   Fingerprint,
   Lock,
@@ -15,10 +16,52 @@ import {
 import { VEHICLE_TYPES } from '@shared/lockedData.js';
 import { validateLicenceNo } from '@shared/simulation.js';
 import { DEMO_PASSWORD } from '@shared/auth.js';
+import { photoFileToDataUrl } from '../utils/photo.js';
+import Avatar from './Avatar.jsx';
 
 const DEMO_LICENCE = 'KA01-2021-0098412';
 
-export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, onEnterDemo }) {
+function FieldHint({ ok, children }) {
+  return (
+    <div className={`field-hint ${ok ? 'ok' : 'bad'}`}>
+      {ok ? <CheckCircle2 size={13} /> : <AlertTriangle size={13} />}
+      {children}
+    </div>
+  );
+}
+
+/** Round photo with a camera button; on phones it offers the front camera. */
+function PhotoPicker({ name, photo, onChange, onError, busy }) {
+  async function handleFile(e) {
+    const file = e.target.files?.[0];
+    e.target.value = ''; // picking the same file again still fires
+    if (!file) return;
+    try {
+      onChange(await photoFileToDataUrl(file));
+    } catch (err) {
+      onError(err.message);
+    }
+  }
+  return (
+    <div className="photo-picker">
+      <Avatar name={name} photo={photo} size={76} />
+      <div className="list-stack" style={{ gap: 6 }}>
+        <label className={`btn btn-sm ${busy ? 'disabled' : ''}`}>
+          <Camera size={14} />
+          {photo ? 'Change photo' : 'Add profile photo'}
+          <input type="file" accept="image/*" capture="user" hidden disabled={busy} onChange={handleFile} />
+        </label>
+        {photo && (
+          <button type="button" className="btn btn-sm btn-ghost" disabled={busy} onClick={() => onChange('')}>
+            Remove
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, onUpdatePhoto, onEnterDemo }) {
   const [mode, setMode] = useState('login'); // 'login' | 'register'
   const [step, setStep] = useState(user?.authenticated ? 2 : 1);
   const [form, setForm] = useState({
@@ -32,7 +75,9 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
     confirmPassword: '',
     emergencyContactName: '',
     emergencyContactPhone: '',
+    photo: '',
   });
+  const [photoSaving, setPhotoSaving] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [otpCode, setOtpCode] = useState('1234');
   const [authError, setAuthError] = useState('');
@@ -46,6 +91,10 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
   }, [user?.authenticated, step]);
 
   const licenceCheck = validateLicenceNo(form.licenceNo);
+  // Checked as the driver types, so a typo shows before they press the button
+  const passwordShort = form.password.length > 0 && form.password.length < 6;
+  const passwordsMatch = form.password === form.confirmPassword;
+  const registerBlocked = mode === 'register' && (passwordShort || !passwordsMatch);
   const field = (key) => ({
     value: form[key],
     onChange: (e) => setForm({ ...form, [key]: e.target.value }),
@@ -84,6 +133,14 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
     setForm((f) => ({ ...f, licenceNo: DEMO_LICENCE, password: DEMO_PASSWORD }));
   }
 
+  async function savePhoto(photo) {
+    setPhotoSaving(true);
+    setVerifyMsg(null);
+    const res = await onUpdatePhoto(photo);
+    setPhotoSaving(false);
+    if (res?.ok === false) setVerifyMsg({ level: 'red', text: res.message || 'Could not save the photo.' });
+  }
+
   async function runMockVerify(method) {
     setScanning(method);
     setVerifyMsg(null);
@@ -108,18 +165,18 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
     <div className="auth-shell fade-in">
       <div style={{ textAlign: 'center', marginBottom: 20 }}>
         <div className="auth-logo">
-          <img src="/logo-dark.png" alt="Exroute Vegatha" />
+          <img src="/logo.png" alt="Exroute Vegatha" />
         </div>
         <span className="pill sim" style={{ marginBottom: 10 }}>
-          <Lock size={12} /> Licensed Driver Portal
+          <Lock size={12} /> For licensed drivers
         </span>
         <h1 style={{ margin: '8px 0 8px', fontSize: 40 }}>
-          Welcome to Exroute Vegatha iBox
+          Welcome to Exroute Vegatha
         </h1>
         <p className="muted" style={{ margin: 0 }}>
           {step === 1
-            ? 'Sign in or create an account with your Driving Licence to begin.'
-            : 'Complete quick driver verification to unlock navigation, signals & safety controls.'}
+            ? 'Sign in, or create an account with your driving licence.'
+            : 'One quick check that it is really you, and you are ready to drive.'}
         </p>
 
         {/* Smooth 2-Step Indicator */}
@@ -132,7 +189,7 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
             2. Verify {isVerified ? '✓' : ''}
           </span>
           <span className="muted">→</span>
-          <span className={`pill ${canProceed ? 'green' : ''}`}>3. Enter Cockpit</span>
+          <span className={`pill ${canProceed ? 'green' : ''}`}>3. Start driving</span>
         </div>
       </div>
 
@@ -156,7 +213,7 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
               </button>
             </div>
             <button type="button" className="btn btn-sm" onClick={useDemoAccount}>
-              Use Demo Account
+              Try a demo account
             </button>
           </div>
 
@@ -167,6 +224,15 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
           )}
 
           <form onSubmit={handleStep1Submit} className="list-stack" style={{ gap: 14 }}>
+            {mode === 'register' && (
+              <PhotoPicker
+                name={form.name}
+                photo={form.photo}
+                onChange={(photo) => setForm((f) => ({ ...f, photo }))}
+                onError={setAuthError}
+              />
+            )}
+
             {mode === 'register' && (
               <div className="grid-equal fade-in" style={{ gap: 12 }}>
                 <div>
@@ -197,19 +263,9 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
                 {...field('licenceNo')}
               />
               {form.licenceNo && (
-                <div
-                  style={{
-                    marginTop: 6,
-                    fontSize: 12,
-                    color: licenceCheck.valid ? '#86efac' : '#fca5a5',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 6,
-                  }}
-                >
-                  {licenceCheck.valid ? <CheckCircle2 size={13} /> : <AlertTriangle size={13} />}
+                <FieldHint ok={licenceCheck.valid}>
                   {licenceCheck.valid ? 'Licence format looks valid.' : licenceCheck.reason}
-                </div>
+                </FieldHint>
               )}
             </div>
 
@@ -224,6 +280,9 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
                   autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
                   {...field('password')}
                 />
+                {mode === 'register' && passwordShort && (
+                  <FieldHint ok={false}>At least 6 characters ({form.password.length}/6).</FieldHint>
+                )}
               </div>
               {mode === 'register' && (
                 <div>
@@ -236,6 +295,11 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
                     autoComplete="new-password"
                     {...field('confirmPassword')}
                   />
+                  {form.confirmPassword && (
+                    <FieldHint ok={passwordsMatch}>
+                      {passwordsMatch ? 'Passwords match.' : 'Passwords do not match.'}
+                    </FieldHint>
+                  )}
                 </div>
               )}
             </div>
@@ -269,13 +333,23 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
                 </div>
                 <div className="grid-equal" style={{ gap: 12 }}>
                   <div>
-                    <label className="field-label">Emergency Contact Name (optional)</label>
-                    <input className="input" {...field('emergencyContactName')} />
+                    <label className="field-label">Emergency Contact Name</label>
+                    <input className="input" required autoComplete="off" {...field('emergencyContactName')} />
                   </div>
                   <div>
-                    <label className="field-label">Emergency Contact Mobile (optional)</label>
-                    <input className="input" type="tel" {...field('emergencyContactPhone')} />
+                    <label className="field-label">Emergency Contact Mobile</label>
+                    <input
+                      className="input"
+                      required
+                      type="tel"
+                      autoComplete="off"
+                      placeholder="91234 56789"
+                      {...field('emergencyContactPhone')}
+                    />
                   </div>
+                </div>
+                <div className="muted" style={{ marginTop: -4 }}>
+                  We alert this person when you press SOS.
                 </div>
               </div>
             )}
@@ -284,7 +358,7 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
               type="submit"
               className="btn btn-primary"
               style={{ width: '100%', padding: '12px 16px' }}
-              disabled={!licenceCheck.valid || submitting}
+              disabled={!licenceCheck.valid || registerBlocked || submitting}
             >
               {mode === 'login' ? 'Log In & Verify' : 'Create Account & Verify'}
               <ArrowRight size={16} />
@@ -293,6 +367,14 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
         </div>
       ) : (
         <div className="card fade-in">
+          <PhotoPicker
+            name={user.name}
+            photo={user.photo}
+            busy={photoSaving}
+            onChange={savePhoto}
+            onError={(text) => setVerifyMsg({ level: 'red', text })}
+          />
+
           <div className="card-header">
             <div>
               <div style={{ fontWeight: 700, fontSize: 15 }}>
@@ -326,7 +408,7 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
                 <Smartphone size={18} color="#e3262b" />
                 <div>
                   <div style={{ fontWeight: 700, fontSize: 13.5 }}>Quick OTP</div>
-                  <div className="muted">Demo code: 1234</div>
+                  <div className="muted">Code sent to your phone (demo: 1234)</div>
                 </div>
               </div>
               <div className="row-wrap" style={{ width: '100%' }}>
@@ -399,7 +481,7 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
                 <QrCode size={18} color="#fbbf24" />
                 <div>
                   <div style={{ fontWeight: 700, fontSize: 13.5 }}>QR Box Pair</div>
-                  <div className="muted">Link phone to iBox</div>
+                  <div className="muted">Pair with your vehicle's box</div>
                 </div>
               </div>
               <button
@@ -425,7 +507,7 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
               {canProceed ? (
                 <>
                   <BadgeCheck size={17} />
-                  Enter iBox Map &amp; Dashboard →
+                  Start driving →
                 </>
               ) : (
                 <>

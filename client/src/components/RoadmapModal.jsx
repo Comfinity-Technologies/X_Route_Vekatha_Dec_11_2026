@@ -27,7 +27,7 @@ export default function RoadmapModal({ open, onClose }) {
         </div>
 
         <div className="grid-equal" style={{ gap: 14 }}>
-          <div className="card" style={{ background: 'rgba(8,16,28,0.65)' }}>
+          <div className="card" style={{ background: 'var(--surface-soft)' }}>
             <h3 className="card-title" style={{ marginBottom: 10 }}>
               <ShieldOff size={16} color="#f59e0b" />
               Intentionally Excluded from Demo
@@ -41,7 +41,7 @@ export default function RoadmapModal({ open, onClose }) {
             </ul>
           </div>
 
-          <div className="card" style={{ background: 'rgba(8,16,28,0.65)' }}>
+          <div className="card" style={{ background: 'var(--surface-soft)' }}>
             <h3 className="card-title" style={{ marginBottom: 10 }}>
               <Layers size={16} color="#22c55e" />
               Post-Demo Rollout Phases

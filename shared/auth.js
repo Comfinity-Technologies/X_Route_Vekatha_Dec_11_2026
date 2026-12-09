@@ -92,6 +92,17 @@ function cleanPhone(phone) {
   return /^[6-9]\d{9}$/.test(local) ? `+91 ${local.slice(0, 5)} ${local.slice(5)}` : null;
 }
 
+// The browser shrinks photos to a small JPEG before upload; this caps what is stored
+const MAX_PHOTO_CHARS = 150000;
+
+/** A profile photo as an image data URL, '' for none, or null when it isn't a usable image. */
+export function cleanPhoto(photo) {
+  const value = String(photo || '');
+  if (!value) return '';
+  if (value.length > MAX_PHOTO_CHARS) return null;
+  return /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/.test(value) ? value : null;
+}
+
 /** Profile fields that are safe to send to the browser (never the password hash). */
 export function publicProfile(account) {
   const { passwordHash, salt, ...profile } = account;
@@ -150,10 +161,15 @@ export function registerDriver(registry, payload = {}) {
     return fail('Passwords do not match.');
   }
 
-  const emergencyContactName = String(payload.emergencyContactName || '').trim();
-  const emergencyRaw = String(payload.emergencyContactPhone || '').trim();
-  const emergencyContactPhone = emergencyRaw ? cleanPhone(emergencyRaw) : '';
-  if (emergencyRaw && !emergencyContactPhone) return fail('Enter a valid emergency contact mobile number.');
+  // SOS calls this person, so every driver must have one
+  const emergencyContactName = String(payload.emergencyContactName || '').trim().replace(/\s+/g, ' ');
+  if (!/[A-Za-z]{2}/.test(emergencyContactName)) return fail('Enter the emergency contact’s name.');
+  const emergencyContactPhone = cleanPhone(payload.emergencyContactPhone);
+  if (!emergencyContactPhone) return fail('Enter a valid 10-digit mobile number for the emergency contact.');
+  if (emergencyContactPhone === phone) return fail('The emergency contact needs a different mobile number from yours.');
+
+  const photo = cleanPhoto(payload.photo);
+  if (photo === null) return fail('Profile photo must be a JPEG, PNG or WebP image under 100 KB.');
 
   const salt = randomSalt();
   const account = {
@@ -166,11 +182,24 @@ export function registerDriver(registry, payload = {}) {
     licenceNo: licence.normalized,
     emergencyContactName,
     emergencyContactPhone,
+    photo,
     salt,
     passwordHash: hashPassword(password, salt),
     createdAt: new Date().toISOString(),
   };
   registry.push(account);
+  return { ok: true, account };
+}
+
+/** Sets or clears ('') a driver's profile photo. Returns { ok, account } or { ok: false, status, message }. */
+export function updateDriverPhoto(registry, licenceNo, photo) {
+  const account = registry.find((a) => licenceKey(a.licenceNo) === licenceKey(licenceNo));
+  if (!account) return { ok: false, status: 404, message: 'Driver account not found.' };
+  const clean = cleanPhoto(photo);
+  if (clean === null) {
+    return { ok: false, status: 400, message: 'Profile photo must be a JPEG, PNG or WebP image under 100 KB.' };
+  }
+  account.photo = clean;
   return { ok: true, account };
 }
 

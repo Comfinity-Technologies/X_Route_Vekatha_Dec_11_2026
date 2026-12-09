@@ -37,7 +37,7 @@ export function validateLicenceNo(licenceNo) {
   return {
     valid: true,
     normalized: raw,
-    reason: 'Driving Licence format verified (Simulated).',
+    reason: 'Driving licence number looks right.',
   };
 }
 
@@ -292,7 +292,24 @@ export function evaluateSafety(vehicle, activeRoute = null) {
     });
   }
 
-  if (!vehicle.seatBelt && vehicle.speedKmh > 0) {
+  // On a two-wheeler the same restraint check means the helmet
+  if (typeMeta.twoWheeler) {
+    if (!vehicle.seatBelt && vehicle.speedKmh > 0) {
+      alerts.push({
+        id: 'HELMET_MOVING',
+        level: 'red',
+        title: 'No Helmet',
+        detail: 'Helmet is OFF while riding.',
+      });
+    } else if (!vehicle.seatBelt) {
+      alerts.push({
+        id: 'HELMET_IDLE',
+        level: 'amber',
+        title: 'Wear Helmet',
+        detail: 'Put on your helmet before riding.',
+      });
+    }
+  } else if (!vehicle.seatBelt && vehicle.speedKmh > 0) {
     alerts.push({
       id: 'SEATBELT_MOVING',
       level: 'red',
@@ -308,14 +325,15 @@ export function evaluateSafety(vehicle, activeRoute = null) {
     });
   }
 
-  if (vehicle.doorOpen && vehicle.speedKmh > 0) {
+  const doorOpen = vehicle.doorOpen && !typeMeta.twoWheeler; // two-wheelers have no doors
+  if (doorOpen && vehicle.speedKmh > 0) {
     alerts.push({
       id: 'DOOR_MOVING',
       level: 'red',
       title: 'Door Open While Moving',
       detail: 'Close all doors immediately before continuing.',
     });
-  } else if (vehicle.doorOpen) {
+  } else if (doorOpen) {
     alerts.push({
       id: 'DOOR_OPEN',
       level: 'amber',
@@ -416,7 +434,7 @@ export function attemptVehicleLock(vehicle, wantLocked) {
       ok: false,
       blocked: true,
       locked: vehicle.locked,
-      reason: `INTERLOCK BLOCKED: Cannot lock while moving (${vehicle.speedKmh} km/h). Reduce speed to 0 km/h first.`,
+      reason: `Can't lock while moving (${vehicle.speedKmh} km/h). Stop the vehicle first.`,
     };
   }
 
@@ -433,7 +451,7 @@ export function attemptVehicleLock(vehicle, wantLocked) {
 export function createInitialSimulationState() {
   return {
     startedAt: Date.now(),
-    simPace: 'auto',
+    simPace: '1x', // real driving speed, like a real navigation app; 'auto' / 10x / 50x are demo fast-forwards
     activeRoute: createDefaultActiveRoute(),
     user: structuredClone(INITIAL_DEMO_USER),
     fleet: structuredClone(INITIAL_FLEET),
@@ -518,6 +536,65 @@ export function applyRoadDistance(route, roadDistanceM) {
   return true;
 }
 
+// Assigned timings by road class — OpenStreetMap gives signal positions, not timings.
+// Bigger roads get longer cycles, as real city signal plans do.
+const SIGNAL_TIMINGS = {
+  motorway: { greenSec: 45, amberSec: 5, redSec: 40 },
+  trunk: { greenSec: 45, amberSec: 5, redSec: 40 },
+  primary: { greenSec: 40, amberSec: 5, redSec: 35 },
+  secondary: { greenSec: 35, amberSec: 5, redSec: 30 },
+  default: { greenSec: 25, amberSec: 5, redSec: 30 },
+};
+
+/** Every route — the LOC-1 → LOC-2 demo corridor included — swaps to real signals once. */
+export function wantsRealSignals(route) {
+  return Boolean(route) && !route.signalSource;
+}
+
+/**
+ * Replaces a route's estimated signals with real ones from OpenStreetMap
+ * (see fetchRoadSignals). Call after applyRoadDistance so distances are on the real road.
+ * Keeps the estimated signals when none are mapped, so the simulation still has junctions.
+ */
+export function applyRealSignals(route, found) {
+  if (!wantsRealSignals(route) || route.distanceSource !== 'road' || !found) return false;
+  const usable = found.filter((s) => s.fraction > 0.005 && s.fraction < 0.995); // vehicles turn around at the ends
+  if (!usable.length) {
+    route.signalSource = 'simulated'; // looked, none mapped — don't ask again
+    return false;
+  }
+  const totalM = route.totalLengthM;
+  // Stretches the lookup couldn't reach keep their estimated signals
+  const gaps = found.gaps || [];
+  const kept = (route.junctions || []).filter((j) => gaps.some(([a, b]) => j.progress >= a && j.progress <= b));
+  const real = usable.map((s) => {
+    const pos = interpolateAlongRoute(s.fraction, route.waypoints, totalM);
+    const timing = SIGNAL_TIMINGS[s.roadClass] || SIGNAL_TIMINGS.default;
+    const cycleSec = timing.greenSec + timing.amberSec + timing.redSec;
+    return {
+      osmId: s.osmId,
+      name: !s.name
+        ? `KM ${(pos.distanceM / 1000).toFixed(1)} Signal`
+        : /\b(signal|junction|circle|cross)\b/i.test(s.name) // OSM sometimes names the signal itself
+          ? s.name
+          : `${s.name} Signal`,
+      distanceM: pos.distanceM,
+      progress: s.fraction,
+      ...timing,
+      offsetSec: s.osmId % cycleSec, // stable per signal, so neighbours don't switch together
+      traffic: pos.traffic,
+      svg: pos.svg,
+      latLng: s.latLng,
+    };
+  });
+  route.junctions = [...real, ...kept]
+    .sort((a, b) => a.distanceM - b.distanceM)
+    .map((j, idx) => ({ ...j, id: `S${idx + 1}` }));
+  route.signalSource = kept.length ? 'mixed' : 'osm';
+  return true;
+}
+
+const ESTIMATED_SIGNAL_GAP_M = 30000; // one estimated signal per town, roughly
 const SIGNAL_STOP_GAP_M = 12; // vehicles wait this far before the junction stop line
 
 function resumeFromSignal(v) {
@@ -532,13 +609,14 @@ export function advanceSimulationTick(state, deltaSec = 1) {
 
   const activeRoute = state.activeRoute || createDefaultActiveRoute();
   const routeLenM = activeRoute.totalLengthM || CORRIDOR_INFO.totalLengthM;
-  const pace = state.simPace || 'auto';
+  const pace = state.simPace || '1x';
 
   const nowMs = Date.now();
   const ambulancePriority = Boolean(state.adminControls?.ambulancePriorityMode);
 
   for (const v of state.fleet) {
-    if (!v.liveLocation || v.locked) continue;
+    // A car on real GPS is moved by its phone's position fixes, not by the simulation
+    if (!v.liveLocation || v.locked || v.gpsMode) continue;
 
     const curDistM = v.progress * routeLenM;
     let nearestAheadM = Infinity;
@@ -621,7 +699,16 @@ export function advanceSimulationTick(state, deltaSec = 1) {
     const deltaProgress = metersMoved / routeLenM;
     let nextP = v.progress + deltaProgress * v.direction;
 
-    if (nextP >= 0.995) {
+    // Your car stops at its destination, like a real trip; the other demo cars are
+    // background traffic and keep driving up and down the road
+    const reachedEnd = v.direction >= 0 ? nextP >= 0.995 : nextP <= 0.005;
+    if (v.isPrimary && reachedEnd) {
+      nextP = v.direction >= 0 ? 1 : 0;
+      v.speedKmh = 0;
+      v.liveLocation = false;
+      delete v.waitingAtSignal;
+      delete v.cruiseKmh;
+    } else if (nextP >= 0.995) {
       nextP = 0.995;
       v.direction = -1;
     } else if (nextP <= 0.005) {
@@ -875,7 +962,7 @@ export function enrichVehicle(
   };
 }
 
-function haversineKm(a, b) {
+export function haversineKm(a, b) {
   const toRad = (d) => (d * Math.PI) / 180;
   const R = 6371;
   const dLat = toRad(b[0] - a[0]);
@@ -943,7 +1030,30 @@ function reverseRoutePreset(preset) {
  * Resolves any From → To query (Coimbatore → Chennai, LOC-1 → LOC-2, or custom cities)
  * into a full simulated corridor with traffic segments and intermediate signals.
  */
-export function buildRouteDefinition(fromInput = 'Coimbatore', toInput = 'Chennai') {
+function findKnownCity(low) {
+  return Object.values(KNOWN_CITIES).find((c) =>
+    [c.name, ...(c.aliases || [])].some((n) => low.includes(n.toLowerCase()))
+  );
+}
+
+/**
+ * True when the planner can place this input without a lookup: blank (defaults), the demo
+ * LOC-1/LOC-2 corridor, or exactly a known city name. "Ukkadam, Coimbatore" is not —
+ * it is geocoded so the route starts at Ukkadam, not Coimbatore's centre.
+ */
+export function isKnownPlace(input) {
+  const low = String(input || '').trim().toLowerCase();
+  if (!low || /loc-[12]|exroute|vegatha/.test(low)) return true;
+  return Object.values(KNOWN_CITIES).some((c) =>
+    [c.name, ...(c.aliases || [])].some((n) => n.toLowerCase() === low)
+  );
+}
+
+/**
+ * `places` optionally carries looked-up coordinates ({ from, to }: { latLng }) for inputs
+ * the planner doesn't know — see buildRouteDefinitionAnywhere in geocode.js.
+ */
+export function buildRouteDefinition(fromInput = 'Coimbatore', toInput = 'Chennai', places = {}) {
   const fromClean = String(fromInput || '').trim() || 'Coimbatore';
   const toClean = String(toInput || '').trim() || 'Chennai';
   const fLow = fromClean.toLowerCase();
@@ -953,7 +1063,9 @@ export function buildRouteDefinition(fromInput = 'Coimbatore', toInput = 'Chenna
     return createDefaultActiveRoute();
   }
 
-  for (const preset of ROUTE_PRESETS) {
+  // A looked-up place is more precise than a preset's city ("Ukkadam, Coimbatore")
+  const geocoded = Boolean(places.from?.latLng || places.to?.latLng);
+  for (const preset of geocoded ? [] : ROUTE_PRESETS) {
     const pf = preset.from.toLowerCase();
     const pt = preset.to.toLowerCase();
     if (fLow.includes(pf) && tLow.includes(pt)) {
@@ -965,16 +1077,18 @@ export function buildRouteDefinition(fromInput = 'Coimbatore', toInput = 'Chenna
   }
 
   // Fallback: generate deterministic simulated highway between any two entered cities/places
-  const findCity = (low) =>
-    Object.values(KNOWN_CITIES).find((c) =>
-      [c.name, ...(c.aliases || [])].some((n) => low.includes(n.toLowerCase()))
-    );
-  const startCity = findCity(fLow) || { name: fromClean, latLng: [11.0168, 76.9558] };
-  const endCity = findCity(tLow) || { name: toClean, latLng: [13.0827, 80.2707] };
+  // Copies, so nudging an end point below never moves a KNOWN_CITIES entry
+  const resolve = (found, low, name, fallbackLatLng) => {
+    if (found?.latLng) return { name, latLng: [...found.latLng] };
+    const city = findKnownCity(low);
+    return city ? { name: city.name, latLng: [...city.latLng] } : { name, latLng: fallbackLatLng };
+  };
+  const startCity = resolve(places.from, fLow, fromClean, [11.0168, 76.9558]);
+  const endCity = resolve(places.to, tLow, toClean, [13.0827, 80.2707]);
 
   // An unknown place must never sit on top of the other end, or the whole route
   // (and every signal on it) collapses to a single point on the map
-  if (haversineKm(startCity.latLng, endCity.latLng) < 5) {
+  if (haversineKm(startCity.latLng, endCity.latLng) < 0.3) {
     startCity.latLng = [endCity.latLng[0] - 0.35, endCity.latLng[1] - 0.4];
   }
 
@@ -1004,11 +1118,27 @@ export function buildRouteDefinition(fromInput = 'Coimbatore', toInput = 'Chenna
     };
   });
 
-  const junctions = [0.12, 0.34, 0.56, 0.78, 0.92].map((p, idx) => {
+  // Until OpenStreetMap's real traffic lights arrive: a couple in each city at the ends,
+  // and one about every 30 km for the towns the highway passes through
+  const spots = [
+    [1200, `${startCity.name} City`],
+    [3500, `${startCity.name} Main Road`],
+    ...Array.from({ length: Math.max(0, Math.floor((totalLengthM - 15000) / ESTIMATED_SIGNAL_GAP_M)) }, (_, i) => {
+      const m = 15000 + i * ESTIMATED_SIGNAL_GAP_M;
+      return [m, `Corridor KM ${Math.round(m / 1000)}`];
+    }),
+    [totalLengthM - 3500, `${endCity.name} Main Road`],
+    [totalLengthM - 1200, `${endCity.name} City`],
+  ]
+    .filter(([m]) => m >= 800 && m <= totalLengthM - 800) // clear of the turnaround at each end
+    .sort((a, b) => a[0] - b[0])
+    .filter(([m], i, all) => i === 0 || m - all[i - 1][0] >= 1000);
+  const junctions = spots.map(([m, place], idx) => {
+    const p = m / totalLengthM;
     const pos = interpolateAlongRoute(p, waypoints, totalLengthM);
     return {
       id: `S${idx + 1}`,
-      name: `${idx === 0 ? startCity.name : idx === 4 ? endCity.name : `Corridor KM ${Math.round((totalLengthM * p) / 1000)}`} Signal`,
+      name: `${place} Signal`,
       distanceM: pos.distanceM,
       progress: p,
       greenSec: 30,
@@ -1052,13 +1182,64 @@ function formatDistLabel(meters) {
  * Computes the complete Pre-Travel Signal Schedule & Road Traffic summary
  * before the user starts driving.
  */
+// Ways of travelling the route planner offers. A two-wheeler cruises a little slower
+// but filters past queues, so slow traffic costs it less time than a car.
+export const TRAVEL_MODES = {
+  car: { id: 'car', label: 'Car', maxCruiseKmh: 80, trafficFactor: { clear: 1, moderate: 0.8, heavy: 0.58 } },
+  bike: { id: 'bike', label: 'Bike', maxCruiseKmh: 45, trafficFactor: { clear: 1, moderate: 0.9, heavy: 0.75 } },
+};
+
+export function travelModeOf(id) {
+  return TRAVEL_MODES[id] || TRAVEL_MODES.car;
+}
+
+/** Cruise speed for a mode: the chosen speed, capped for that mode. */
+export function modeCruiseKmh(modeId, cruiseKmh = 50) {
+  return Math.min(clamp(Number(cruiseKmh) || 50, 20, 80), travelModeOf(modeId).maxCruiseKmh);
+}
+
+/** Average speed a mode keeps through a stretch of road with this traffic. */
+export function modeSpeedKmh(modeId, cruiseKmh, traffic = 'clear') {
+  const factor = travelModeOf(modeId).trafficFactor[traffic] ?? 1;
+  return Math.max(18, Math.round(modeCruiseKmh(modeId, cruiseKmh) * factor));
+}
+
+/** Seconds to drive `totalLengthM` of this route in a mode, stretch by stretch. */
+export function modeTripSec(routeDef, modeId, cruiseKmh) {
+  const waypoints = routeDef?.waypoints || [];
+  const totalLengthM = routeDef?.totalLengthM || 1000;
+  if (waypoints.length < 2) return totalLengthM / (modeSpeedKmh(modeId, cruiseKmh) / 3.6);
+  let sec = 0;
+  for (let i = 0; i < waypoints.length - 1; i++) {
+    const segDistM = Math.max(waypoints[i + 1].distanceM - waypoints[i].distanceM, 100);
+    sec += segDistM / (modeSpeedKmh(modeId, cruiseKmh, waypoints[i].traffic || 'clear') / 3.6);
+  }
+  return sec;
+}
+
+/**
+ * Puts a planned route in car or bike mode, and the driver's vehicle with it: picking
+ * Bike rides a two-wheeler (helmet checks, bike speed limit); Car leaves a registered
+ * truck or bus as it is. Without a choice the mode follows the vehicle.
+ */
+export function applyTravelMode(routeDef, vehicle, modeId) {
+  const mode = TRAVEL_MODES[modeId] ? modeId : vehicle?.vehicleType === 'bike' ? 'bike' : 'car';
+  routeDef.travelMode = mode;
+  routeDef.cruiseSpeedKmh = modeCruiseKmh(mode, routeDef.cruiseSpeedKmh);
+  if (vehicle) {
+    if (mode === 'bike') vehicle.vehicleType = 'bike';
+    else if (vehicle.vehicleType === 'bike') vehicle.vehicleType = 'car';
+  }
+}
+
 export function computePreTravelPlan(
   routeDef,
   cruiseSpeedKmh = 50,
   nowMs = Date.now(),
   ambulancePriority = false
 ) {
-  const plannedKmh = clamp(Number(cruiseSpeedKmh) || 50, 20, 80);
+  const mode = routeDef.travelMode;
+  const plannedKmh = modeCruiseKmh(mode, cruiseSpeedKmh);
   const waypoints = routeDef.waypoints || [];
   const totalLengthM = routeDef.totalLengthM || 1000;
 
@@ -1073,8 +1254,7 @@ export function computePreTravelPlan(
     const traffic = a.traffic || 'clear';
     trafficSummary[traffic] = (trafficSummary[traffic] || 0) + 1;
 
-    const trafficFactor = traffic === 'heavy' ? 0.58 : traffic === 'moderate' ? 0.8 : 1.0;
-    const effectiveSpeedKmh = Math.max(18, Math.round(plannedKmh * trafficFactor));
+    const effectiveSpeedKmh = modeSpeedKmh(mode, plannedKmh, traffic);
     const segSec = segDistM / (effectiveSpeedKmh / 3.6);
     totalTravelSec += segSec;
 
@@ -1107,8 +1287,7 @@ export function computePreTravelPlan(
   const preTravelSignals = (routeDef.junctions || []).map((j) => {
     const live = getSignalState(j, nowMs, ambulancePriority);
     const traffic = j.traffic || 'clear';
-    const trafficFactor = traffic === 'heavy' ? 0.58 : traffic === 'moderate' ? 0.8 : 1.0;
-    const effectiveKmh = Math.max(18, plannedKmh * trafficFactor);
+    const effectiveKmh = modeSpeedKmh(mode, plannedKmh, traffic);
     const etaFromStartSec = cumulativeEtaSec(j.distanceM);
     const arrivalSig = getSignalState(j, nowMs + etaFromStartSec * 1000, ambulancePriority);
 
@@ -1143,6 +1322,7 @@ export function computePreTravelPlan(
 
   return {
     route: routeDef,
+    travelMode: travelModeOf(mode).id,
     plannedCruiseKmh: plannedKmh,
     totalDistanceLabel: formatDistLabel(totalLengthM),
     estimatedDurationLabel: formatDurationSec(totalTravelSec),

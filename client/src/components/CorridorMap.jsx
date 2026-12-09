@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { Globe, Layers, Navigation, Satellite } from 'lucide-react';
+import { Globe, Layers, LocateFixed, Map as MapIcon, Navigation, Satellite } from 'lucide-react';
 import {
   EMERGENCY_SERVICES,
   FACILITIES,
@@ -9,32 +9,38 @@ import {
   ROUTE_WAYPOINTS,
 } from '@shared/lockedData.js';
 import {
-  fetchRoadGeometry,
+  fetchRouteGeometry,
   pointAtFraction,
-  roadRouteRequestPoints,
   sliceByFraction,
 } from '@shared/roadRoute.js';
+import { formatAway } from './EmergencyAlertBanner.jsx';
+import LiveMap from './LiveMap.jsx';
 
 const SIGNAL_HEX = {
-  green: '#22c55e',
-  amber: '#f59e0b',
-  red: '#ef4444',
+  green: '#1e9e4a',
+  amber: '#f29900',
+  red: '#d93025',
 };
 
 const TRAFFIC_HEX = {
-  clear: '#22c55e',
-  moderate: '#f59e0b',
-  heavy: '#ef4444',
+  clear: '#1e9e4a',
+  moderate: '#f29900',
+  heavy: '#d93025',
 };
+
+// Full-screen map draws the route like Google Maps: blue where it's clear
+const ROUTE_HEX = { ...TRAFFIC_HEX, clear: '#1a73e8' };
 
 // Online base maps. Esri World Imagery needs no API key; its attribution must stay visible.
 const ESRI_ATTRIBUTION =
   'Imagery &copy; Esri, Maxar, Earthstar Geographics &amp; the GIS User Community (Simulated Route Overlay)';
 const BASE_LAYERS = {
+  // OpenStreetMap's own tile servers block apps like this one ("Access blocked" tiles)
+  // and CARTO now needs an API key, so Street uses Esri's keyless road map
   osm: [
     {
-      url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
-      options: { attribution: '&copy; OpenStreetMap (Simulated Route Overlay)', maxZoom: 18 },
+      url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
+      options: { attribution: ESRI_ATTRIBUTION, maxZoom: 19 },
     },
   ],
   satellite: [
@@ -55,9 +61,9 @@ const BASE_LAYERS = {
 };
 
 const MAP_MODES = [
-  { id: 'offline', label: 'Offline' },
-  { id: 'osm', label: 'Street' },
-  { id: 'satellite', label: 'Satellite' },
+  { id: 'osm', label: 'Default', Icon: Globe },
+  { id: 'satellite', label: 'Satellite', Icon: Satellite },
+  { id: 'offline', label: 'Offline', Icon: MapIcon },
 ];
 
 /** Compass bearing in degrees from a to b ([lat, lng]); 0 = north, 90 = east. */
@@ -155,6 +161,17 @@ function NavPanel({ vehicle, routeLenM }) {
   );
 }
 
+// Hazard text comes from other drivers, so it must not be read as HTML
+function escapeHtml(text) {
+  return String(text ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
+function sosTip(e) {
+  if (e.mine) return `Your SOS — drivers nearby can see this: ${escapeHtml(e.reason)}`;
+  const away = e.distanceKm != null ? ` • ${formatAway(e.distanceKm)}` : '';
+  return `SOS: ${escapeHtml(e.from)} needs help${away} — ${escapeHtml(e.reason)}`;
+}
+
 export default function CorridorMap({
   navigateToken = 0,
   activeRoute,
@@ -164,14 +181,37 @@ export default function CorridorMap({
   showFacilities = true,
   showEmergency = true,
   highlightQuery = '',
+  hazardAlerts = [],
+  emergencies = [], // live SOS pins: yours and other drivers'
+  hideRoute = false, // no trip planned yet: map without a route or its signals
   onSelectLoc,
   compact = false,
+  // 'full': fills its parent with floating controls (the Google-Maps-style home screen)
+  variant = 'card',
+  navMode = false, // turn-by-turn on: the navigation screen draws its own controls
+  recentreToken = 0, // bump to zoom back onto the car and follow it
+  overviewToken = 0, // bump to show the whole route
+  followOffset = 0, // while following, keep the car this fraction of the height below centre
+  fitBottomPx = 20, // space a bottom sheet covers when framing the whole route
+  headingUp = true, // navigation: the map turns with the car
+  etaLabel = null, // directions: trip time bubble on the route
+  onBearingChange,
+  onFollowChange,
+  onRoadGeometry,
+  gpsPosition = null, // real GPS fix off the route: show the car there, not on the road
+  placeFilter = null, // street map: only this kind of place (petrol, hospital...); null = all
+  onPlaceDirections,
+  onMapClick,
 }) {
-  const [mapMode, setMapMode] = useState('offline'); // 'offline' | 'osm' | 'satellite'
+  const isFull = variant === 'full';
+  const [mapMode, setMapMode] = useState(isFull ? 'osm' : 'offline'); // 'offline' | 'osm' | 'satellite'
+  const [layersOpen, setLayersOpen] = useState(false);
   const [tileError, setTileError] = useState(false);
   const leafletContainerRef = useRef(null);
   const leafletMapRef = useRef(null);
   const routeLayerRef = useRef(null);
+  const travelledLineRef = useRef(null);
+  const lastOverviewRef = useRef(0);
   const markersLayerRef = useRef(null);
   const baseLayersRef = useRef([]);
   const fittedRouteKeyRef = useRef(null);
@@ -180,7 +220,7 @@ export default function CorridorMap({
   const [pendingFollow, setPendingFollow] = useState(false); // Start Drive: follow once the map is ready
   const followRef = useRef(false);
   followRef.current = follow || pendingFollow; // either way, don't re-frame the whole route
-  const markerRefs = useRef({ vehicles: new Map(), signals: new Map() });
+  const markerRefs = useRef({ vehicles: new Map(), signals: new Map(), hazards: new Map(), sos: new Map() });
   const isOnline = mapMode !== 'offline';
 
   const waypoints = activeRoute?.waypoints || ROUTE_WAYPOINTS;
@@ -202,8 +242,11 @@ export default function CorridorMap({
     const map = L.map(leafletContainerRef.current, {
       center: [12.1, 78.6],
       zoom: 7,
-      zoomControl: true,
+      zoomControl: !isFull, // full screen: pinch / scroll to zoom, like Google Maps
     });
+    // The map's box changes with the window and the side panel; keep tiles filling it
+    const resizeObserver = new ResizeObserver(() => map.invalidateSize());
+    resizeObserver.observe(leafletContainerRef.current);
 
     map.attributionControl.addAttribution('Road routing &copy; OSRM / OpenStreetMap');
     routeLayerRef.current = L.layerGroup().addTo(map);
@@ -211,13 +254,14 @@ export default function CorridorMap({
     leafletMapRef.current = map;
 
     return () => {
+      resizeObserver.disconnect();
       map.remove();
       leafletMapRef.current = null;
       routeLayerRef.current = null;
       markersLayerRef.current = null;
       baseLayersRef.current = [];
       fittedRouteKeyRef.current = null;
-      markerRefs.current = { vehicles: new Map(), signals: new Map() };
+      markerRefs.current = { vehicles: new Map(), signals: new Map(), hazards: new Map(), sos: new Map() };
     };
   }, [isOnline]);
 
@@ -247,9 +291,9 @@ export default function CorridorMap({
 
   // Fetch the real-road shape for this route; straight lines remain the fallback
   useEffect(() => {
-    if (!isOnline) return undefined;
+    if (!isOnline || isFull) return undefined; // the full-screen map fetches its own
     let cancelled = false;
-    fetchRoadGeometry(roadRouteRequestPoints(activeRoute, waypoints)).then((geom) => {
+    fetchRouteGeometry(activeRoute, waypoints).then((geom) => {
       if (!cancelled) setRoad(geom ? { key: routeKey, geom } : null);
     });
     return () => {
@@ -258,6 +302,15 @@ export default function CorridorMap({
   }, [isOnline, routeKey]);
 
   const roadGeom = road?.key === routeKey ? road.geom : null;
+
+  // The navigation screen needs the road's turn list
+  useEffect(() => {
+    if (!isFull) onRoadGeometry?.(roadGeom);
+  }, [roadGeom]);
+
+  useEffect(() => {
+    if (!isFull) onFollowChange?.(follow || pendingFollow);
+  }, [follow, pendingFollow]);
   const routeLenM = activeRoute?.totalLengthM || waypoints[waypoints.length - 1]?.distanceM || 1;
   const fractionOf = (distanceM) => Math.min(1, Math.max(0, distanceM / routeLenM));
 
@@ -267,30 +320,40 @@ export default function CorridorMap({
     const map = leafletMapRef.current;
     const layer = routeLayerRef.current;
     layer.clearLayers();
+    if (hideRoute) {
+      fittedRouteKeyRef.current = null;
+      return;
+    }
 
     // Dark casing so the route stands out on satellite imagery
     L.polyline(roadGeom ? roadGeom.coords : waypoints.map((w) => w.latLng), {
-      color: '#000',
-      weight: 11,
-      opacity: 0.45,
+      color: isFull ? '#174ea6' : '#000',
+      weight: isFull ? 12 : 11,
+      opacity: isFull ? 0.85 : 0.45,
       interactive: false,
     }).addTo(layer);
 
+    const palette = isFull ? ROUTE_HEX : TRAFFIC_HEX;
     for (let i = 0; i < waypoints.length - 1; i++) {
       const a = waypoints[i];
       const b = waypoints[i + 1];
-      const segColor = TRAFFIC_HEX[a.traffic || 'clear'] || '#38bdf8';
+      const segColor = palette[a.traffic || 'clear'] || '#1a73e8';
       const path = roadGeom
         ? sliceByFraction(roadGeom, fractionOf(a.distanceM), fractionOf(b.distanceM))
         : [a.latLng, b.latLng];
       L.polyline(path, {
         color: segColor,
-        weight: 6,
-        opacity: 0.9,
+        weight: isFull ? 8 : 6,
+        opacity: isFull ? 1 : 0.9,
       })
         .bindTooltip(`${a.roadName} → ${b.roadName} (${(a.traffic || 'clear').toUpperCase()})`)
         .addTo(layer);
     }
+
+    // Road already driven turns grey, as in Google Maps navigation (updated as the car moves)
+    travelledLineRef.current = roadGeom
+      ? L.polyline([], { color: '#9aa0a6', weight: isFull ? 8 : 6, opacity: 1, interactive: false }).addTo(layer)
+      : null;
 
     const startLatLng = roadGeom ? roadGeom.coords[0] : waypoints[0]?.latLng;
     const endLatLng = roadGeom ? roadGeom.coords[roadGeom.coords.length - 1] : waypoints[waypoints.length - 1]?.latLng;
@@ -298,7 +361,7 @@ export default function CorridorMap({
       L.circleMarker(startLatLng, {
         radius: 9,
         color: '#031524',
-        fillColor: '#38bdf8',
+        fillColor: '#1a73e8',
         fillOpacity: 1,
       })
         .bindPopup(`<b>FROM:</b> ${activeRoute?.from || 'Start'}`)
@@ -325,10 +388,10 @@ export default function CorridorMap({
         map.setView(bounds.getCenter(), 13); // degenerate route: avoid zooming to street level
       } else {
         // Zoomed out past the route itself so the surrounding area gives context
-        map.fitBounds(bounds.pad(0.45), { padding: [20, 20] });
+        map.fitBounds(bounds.pad(0.2), { paddingTopLeft: [20, 90], paddingBottomRight: [20, fitBottomPx] });
       }
     }
-  }, [isOnline, routeKey, roadGeom]);
+  }, [isOnline, routeKey, roadGeom, hideRoute]);
 
   // Update signal & vehicle markers in place (setLatLng) so CSS can glide them between
   // the 500 ms data updates instead of jumping; rebuilding them would reset the animation
@@ -392,7 +455,7 @@ export default function CorridorMap({
       const latLng = roadGeom ? pointAtFraction(roadGeom, v.progress) : v.position?.latLng;
       if (!latLng) return;
       liveVehicles.add(v.id);
-      const color = v.isPrimary ? '#38bdf8' : v.isEmergency ? '#ef4444' : '#a78bfa';
+      const color = v.isPrimary ? '#1a73e8' : v.isEmergency ? '#ef4444' : '#a78bfa';
       const status = v.waitingAtSignal ? 'STOP' : `${v.speedKmh}km/h`;
       // Heading along the road (or the straight segment) in the direction of travel
       const ahead = roadGeom
@@ -410,21 +473,89 @@ export default function CorridorMap({
         { zIndexOffset: v.isPrimary ? 1000 : 500 }
       );
       setTip(refs.vehicles.get(v.id).marker, `${v.callsign || v.id} (${v.speedKmh} km/h)`);
-      if (v.isPrimary) primaryLatLng = latLng;
+      if (v.isPrimary) {
+        primaryLatLng = latLng;
+        if (travelledLineRef.current && roadGeom) {
+          const forward = v.direction >= 0;
+          travelledLineRef.current.setLatLngs(
+            v.progress > 0 && v.progress < 1
+              ? sliceByFraction(roadGeom, forward ? 0 : v.progress, forward ? v.progress : 1)
+              : []
+          );
+        }
+      }
     });
     prune(refs.vehicles, liveVehicles);
 
+    // Hazards other drivers reported on this route (V2V)
+    const liveHazards = new Set();
+    hazardAlerts.forEach((h) => {
+      if (!h.latLng) return;
+      liveHazards.add(h.hazardId);
+      upsert(
+        refs.hazards,
+        h.hazardId,
+        h.latLng,
+        `<div class="lf-hazard"><span class="lf-hazard-mark">⚠</span><span class="lf-tag">${escapeHtml(h.place)}</span></div>`,
+        { zIndexOffset: 900 }
+      );
+      setTip(refs.hazards.get(h.hazardId).marker, `${escapeHtml(h.place)}: ${escapeHtml(h.message)} (from ${escapeHtml(h.from)})`);
+    });
+    prune(refs.hazards, liveHazards);
+
+    // Other drivers who pressed SOS: a pulsing red pin anyone passing can head to
+    const liveSos = new Set();
+    emergencies.forEach((e) => {
+      if (!e.latLng) return;
+      liveSos.add(e.id);
+      upsert(
+        refs.sos,
+        e.id,
+        e.latLng,
+        `<div class="lf-hazard lf-sos"><span class="lf-sos-mark">SOS</span><span class="lf-tag">${escapeHtml(e.from)}</span></div>`,
+        { zIndexOffset: 950 }
+      );
+      setTip(refs.sos.get(e.id).marker, sosTip(e));
+    });
+    prune(refs.sos, liveSos);
+
     if (follow && primaryLatLng && leafletMapRef.current) {
-      leafletMapRef.current.panTo(primaryLatLng, { animate: true, duration: 0.5, easeLinearity: 1 });
+      leafletMapRef.current.panTo(followCentre(primaryLatLng), { animate: true, duration: 0.5, easeLinearity: 1 });
     }
-  }, [isOnline, signals, vehicles, nextSignalId, roadGeom, follow]);
+  }, [isOnline, signals, vehicles, nextSignalId, roadGeom, follow, hazardAlerts, emergencies]);
+
+  // Navigation keeps the car low on screen so more of the road ahead shows
+  function followCentre(latLng) {
+    const map = leafletMapRef.current;
+    if (!map || !followOffset) return latLng;
+    const zoom = map.getZoom();
+    const shiftPx = map.getSize().y * followOffset;
+    return map.unproject(map.project(latLng, zoom).subtract([0, shiftPx]), zoom);
+  }
+
+  useEffect(() => {
+    if (recentreToken && isOnline) startFollowing();
+  }, [recentreToken]);
+
+  // Whole-route view (the compass button while navigating)
+  useEffect(() => {
+    const map = leafletMapRef.current;
+    if (!overviewToken || !map) return;
+    // The road shape arriving refines the overview, but never pulls the view off a followed car
+    const asked = overviewToken !== lastOverviewRef.current;
+    lastOverviewRef.current = overviewToken;
+    if (!asked && followRef.current) return;
+    setFollow(false);
+    const bounds = L.latLngBounds(roadGeom ? roadGeom.coords : waypoints.map((w) => w.latLng));
+    map.fitBounds(bounds, { paddingTopLeft: [30, navMode ? 170 : 110], paddingBottomRight: [80, fitBottomPx] });
+  }, [overviewToken, roadGeom]);
 
   // Start Drive: switch to the real map and, once it (and ideally the road shape) is
   // ready, zoom onto the vehicle and follow it
   useEffect(() => {
     if (!navigateToken) return;
     setFollow(false);
-    setMapMode((m) => (m === 'offline' ? 'satellite' : m));
+    setMapMode((m) => (m === 'offline' ? 'osm' : m));
     setPendingFollow(true);
   }, [navigateToken]);
 
@@ -453,9 +584,48 @@ export default function CorridorMap({
       ? pointAtFraction(roadGeom, primaryVehicle.progress)
       : primaryVehicle.position?.latLng;
     // Street level in the city, a little wider on highways so the next signal is in view
-    const navZoom = routeLenM <= 10000 ? 16 : 14;
-    if (latLng) map.setView(latLng, Math.max(map.getZoom(), navZoom));
+    const navZoom = navMode ? (routeLenM <= 10000 ? 17 : 16) : routeLenM <= 10000 ? 16 : 14;
+    if (latLng) {
+      map.setView(latLng, Math.max(map.getZoom(), navZoom), { animate: false });
+      map.panTo(followCentre(latLng), { animate: false });
+    }
     setFollow(true);
+  }
+
+  // Home screen street / satellite map: the Google-Maps-style vector map
+  if (isFull && isOnline) {
+    return (
+      <div className="cmap-full">
+        <LiveMap
+          activeRoute={activeRoute}
+          waypoints={waypoints}
+          routeKey={routeKey}
+          routeLenM={routeLenM}
+          vehicles={vehicles}
+          signals={signals}
+          nextSignalId={nextSignalId}
+          hazardAlerts={hazardAlerts}
+          emergencies={emergencies}
+          hideRoute={hideRoute}
+          mapMode={mapMode}
+          onMapMode={setMapMode}
+          navMode={navMode}
+          headingUp={headingUp}
+          navigateToken={navigateToken}
+          recentreToken={recentreToken}
+          overviewToken={overviewToken}
+          fitBottomPx={fitBottomPx}
+          etaLabel={etaLabel}
+          onFollowChange={onFollowChange}
+          onRoadGeometry={onRoadGeometry}
+          onBearingChange={onBearingChange}
+          gpsPosition={gpsPosition}
+          placeFilter={placeFilter}
+          onPlaceDirections={onPlaceDirections}
+          onMapClick={onMapClick}
+        />
+      </div>
+    );
   }
 
   const routePointsAttr = waypoints.map((w) => `${w.svg.x},${w.svg.y}`).join(' ');
@@ -464,17 +634,42 @@ export default function CorridorMap({
   const startWp = waypoints[0];
   const endWp = waypoints[waypoints.length - 1];
 
+  const mapLayerButtons = MAP_MODES.map(({ id, label, Icon }) => (
+    <button
+      key={id}
+      type="button"
+      className={`seg-btn ${mapMode === id ? 'active' : ''}`}
+      onClick={() => {
+        setMapMode(id);
+        setLayersOpen(false);
+      }}
+    >
+      <Icon size={13} />
+      {label}
+    </button>
+  ));
+
+  const tileWarning = tileError && isOnline && (
+    <div className="banner amber map-tile-warning">
+      <span>Online map tiles unreachable — the offline map works without internet.</span>
+      <button type="button" className="btn btn-sm" onClick={() => setMapMode('offline')}>
+        Use offline map
+      </button>
+    </div>
+  );
+
   return (
-    <div>
+    <div className={isFull ? 'cmap-full' : undefined}>
+      {!isFull && (
       <div className="row-between" style={{ marginBottom: 10 }}>
         <div className="row-wrap">
           <span className="pill sim">
             <Layers size={13} />
             {mapMode === 'offline'
-              ? 'Offline Simulated Route Map'
+              ? 'Offline simulated map'
               : mapMode === 'satellite'
-                ? 'Satellite (Esri) + Traffic Overlay'
-                : 'Online OSM + Traffic Overlay'}
+                ? 'Satellite + traffic'
+                : 'Street map + traffic'}
           </span>
           {primary && (
             <span className="pill">
@@ -495,43 +690,25 @@ export default function CorridorMap({
           </button>
         )}
         <div className="segmented" role="group" aria-label="Map view">
-          {MAP_MODES.map((m) => (
-            <button
-              key={m.id}
-              type="button"
-              className={`seg-btn ${mapMode === m.id ? 'active' : ''}`}
-              onClick={() => setMapMode(m.id)}
-            >
-              {m.id === 'satellite' ? <Satellite size={13} /> : m.id === 'osm' ? <Globe size={13} /> : null}
-              {m.label}
-            </button>
-          ))}
+          {mapLayerButtons}
         </div>
         </div>
       </div>
-
-      {tileError && isOnline && (
-        <div className="banner amber" style={{ marginBottom: 10 }}>
-          <span>
-            Online map tiles unreachable — switch back to the <strong>Offline Vector Map</strong> for
-            zero-internet demo view.
-          </span>
-          <button type="button" className="btn btn-sm" onClick={() => setMapMode('offline')}>
-            Use Offline Map
-          </button>
-        </div>
       )}
 
+      {!isFull && tileWarning}
+
       <div className="map-frame">
-        <NavPanel vehicle={vehicles.find((v) => v.isPrimary)} routeLenM={routeLenM} />
-      <div className="map-shell">
+        {!isFull && <NavPanel vehicle={vehicles.find((v) => v.isPrimary)} routeLenM={routeLenM} />}
+      <div className={`map-shell${isFull ? ' map-shell-full' : ''}`}>
         {isOnline ? (
           <div ref={leafletContainerRef} className="leaflet-box" />
         ) : (
           <svg
             viewBox="0 0 1000 540"
             className="map-svg"
-            style={{ maxHeight: compact ? 310 : 420 }}
+            style={isFull ? undefined : { maxHeight: compact ? 310 : 420 }}
+            preserveAspectRatio="xMidYMid meet"
             role="img"
             aria-label="Exroute Vegatha Simulated Route & Traffic Map"
           >
@@ -540,26 +717,26 @@ export default function CorridorMap({
                 <path
                   d="M 40 0 L 0 0 0 40"
                   fill="none"
-                  stroke="rgba(148,163,184,0.08)"
+                  stroke="rgba(95,99,104,0.07)"
                   strokeWidth="1"
                 />
               </pattern>
             </defs>
 
-            <rect width="1000" height="540" fill="#0a0b0f" />
+            <rect width="1000" height="540" fill="#eef1f4" />
             <rect width="1000" height="540" fill="url(#grid)" />
 
             {/* Subtle block silhouettes */}
-            <rect x="70" y="70" width="160" height="110" rx="14" fill="rgba(255,255,255,0.035)" />
-            <rect x="290" y="90" width="170" height="90" rx="14" fill="rgba(255,255,255,0.035)" />
-            <rect x="520" y="370" width="210" height="110" rx="14" fill="rgba(255,255,255,0.035)" />
-            <rect x="770" y="300" width="160" height="140" rx="14" fill="rgba(255,255,255,0.035)" />
+            <rect x="70" y="70" width="160" height="110" rx="14" fill="#e1e5ea" />
+            <rect x="290" y="90" width="170" height="90" rx="14" fill="#e1e5ea" />
+            <rect x="520" y="370" width="210" height="110" rx="14" fill="#e1e5ea" />
+            <rect x="770" y="300" width="160" height="140" rx="14" fill="#e1e5ea" />
 
             {/* Road casing */}
             <polyline
               points={routePointsAttr}
               fill="none"
-              stroke="#262a33"
+              stroke="#c3c8cf"
               strokeWidth="26"
               strokeLinecap="round"
               strokeLinejoin="round"
@@ -568,7 +745,7 @@ export default function CorridorMap({
             {/* Traffic-coloured route segments (Clear=Green, Moderate=Amber, Heavy=Red) */}
             {waypoints.slice(0, -1).map((a, idx) => {
               const b = waypoints[idx + 1];
-              const segHex = TRAFFIC_HEX[a.traffic || 'clear'] || '#38bdf8';
+              const segHex = TRAFFIC_HEX[a.traffic || 'clear'] || '#1a73e8';
               return (
                 <line
                   key={`${a.id}-${b.id}`}
@@ -586,7 +763,7 @@ export default function CorridorMap({
             <polyline
               points={routePointsAttr}
               fill="none"
-              stroke="rgba(255,255,255,0.45)"
+              stroke="rgba(255,255,255,0.95)"
               strokeWidth="2"
               strokeDasharray="10 12"
             />
@@ -596,12 +773,12 @@ export default function CorridorMap({
               <g
                 transform={`translate(${waypoints[Math.floor(waypoints.length / 2)].svg.x}, ${waypoints[Math.floor(waypoints.length / 2)].svg.y})`}
               >
-                <rect x="-48" y="-38" width="96" height="22" rx="6" fill="#111318" stroke="#f59e0b" />
+                <rect x="-48" y="-38" width="96" height="22" rx="6" fill="#fff" stroke="#f29900" />
                 <text
                   x="0"
                   y="-23"
                   textAnchor="middle"
-                  fill="#fcd34d"
+                  fill="#b06000"
                   fontSize="10"
                   fontWeight="700"
                 >
@@ -620,8 +797,8 @@ export default function CorridorMap({
                 const tag = f.category === 'parking' ? 'P' : f.category === 'ev' ? 'EV' : 'F';
                 return (
                   <g key={f.id} transform={`translate(${f.svg.x}, ${f.svg.y})`}>
-                    {match && <circle r="22" fill="rgba(56,189,248,0.28)" />}
-                    <circle r="13" fill="#111318" stroke={badgeColor} strokeWidth="2.5" />
+                    {match && <circle r="22" fill="rgba(26,115,232,0.28)" />}
+                    <circle r="13" fill="#fff" stroke={badgeColor} strokeWidth="2.5" />
                     <text y="4" textAnchor="middle" fill={badgeColor} fontSize="10" fontWeight="800">
                       {tag}
                     </text>
@@ -643,11 +820,11 @@ export default function CorridorMap({
                       width="36"
                       height="22"
                       rx="6"
-                      fill="#450a0a"
-                      stroke="#f87171"
+                      fill="#fce8e6"
+                      stroke="#d93025"
                       strokeWidth="1.5"
                     />
-                    <text y="4" textAnchor="middle" fill="#fecaca" fontSize="9.5" fontWeight="800">
+                    <text y="4" textAnchor="middle" fill="#c5221f" fontSize="9.5" fontWeight="800">
                       {tag}
                     </text>
                   </g>
@@ -667,15 +844,15 @@ export default function CorridorMap({
                     >
                       <circle
                         r={isSelected ? 22 : 16}
-                        fill={isSelected ? 'rgba(56,189,248,0.22)' : 'rgba(148,163,184,0.12)'}
-                        stroke={isSelected ? '#38bdf8' : '#64748b'}
+                        fill={isSelected ? 'rgba(26,115,232,0.22)' : 'rgba(148,163,184,0.12)'}
+                        stroke={isSelected ? '#1a73e8' : '#64748b'}
                         strokeWidth="2"
                       />
                       <rect x="-26" y="-36" width="52" height="20" rx="6" fill="#c81e24" />
                       <text y="-22" textAnchor="middle" fill="#fff" fontSize="11" fontWeight="800">
                         {loc.code}
                       </text>
-                      <text y="33" textAnchor="middle" fill="#cbd5e1" fontSize="10.5" fontWeight="600">
+                      <text y="33" textAnchor="middle" fill="#3c4043" fontSize="10.5" fontWeight="600">
                         {loc.name.split('(')[0].trim()}
                       </text>
                     </g>
@@ -685,7 +862,7 @@ export default function CorridorMap({
                 <>
                   {startWp && (
                     <g transform={`translate(${startWp.svg.x}, ${startWp.svg.y})`}>
-                      <circle r="18" fill="rgba(56,189,248,0.22)" stroke="#38bdf8" strokeWidth="2" />
+                      <circle r="18" fill="rgba(26,115,232,0.22)" stroke="#1a73e8" strokeWidth="2" />
                       <rect x="-46" y="-38" width="92" height="20" rx="6" fill="#c81e24" />
                       <text y="-24" textAnchor="middle" fill="#fff" fontSize="10.5" fontWeight="800">
                         FROM: {activeRoute?.from}
@@ -716,16 +893,16 @@ export default function CorridorMap({
                     <circle
                       r="25"
                       fill="none"
-                      stroke="#38bdf8"
+                      stroke="#1a73e8"
                       strokeWidth="2.5"
                       strokeDasharray="4 3"
                     />
                   )}
                   {match && <circle r="28" fill="rgba(250,204,21,0.25)" />}
-                  <circle r="16" fill="rgba(17,19,24,0.92)" stroke={hex} strokeWidth="3" />
+                  <circle r="16" fill="#fff" stroke={hex} strokeWidth="3" />
                   <circle r="6.5" fill={hex} />
-                  <rect x="-36" y="21" width="72" height="19" rx="5" fill="#111318" stroke={isNext ? '#38bdf8' : hex} />
-                  <text y="34" textAnchor="middle" fill="#f8fafc" fontSize="9.5" fontWeight="700">
+                  <rect x="-36" y="21" width="72" height="19" rx="5" fill="#fff" stroke={isNext ? '#1a73e8' : hex} />
+                  <text y="34" textAnchor="middle" fill="#1f2328" fontSize="9.5" fontWeight="700">
                     {isNext ? `NEXT ${sig.remainingSec}s` : `${sig.junctionId} • ${sig.remainingSec}s`}
                   </text>
                 </g>
@@ -752,7 +929,7 @@ export default function CorridorMap({
               if (!pt) return null;
               const isPrimary = v.isPrimary;
               const fill = isPrimary
-                ? '#38bdf8'
+                ? '#1a73e8'
                 : v.isEmergency
                   ? '#ef4444'
                   : v.safety?.overallLevel === 'red'
@@ -764,8 +941,8 @@ export default function CorridorMap({
                   {isPrimary && (
                     <circle
                       r="22"
-                      fill="rgba(56,189,248,0.22)"
-                      stroke="#38bdf8"
+                      fill="rgba(26,115,232,0.22)"
+                      stroke="#1a73e8"
                       strokeWidth="1.5"
                     />
                   )}
@@ -793,14 +970,14 @@ export default function CorridorMap({
                     width="84"
                     height="18"
                     rx="5"
-                    fill="#0a0b0f"
+                    fill="#fff"
                     stroke={fill}
                     strokeWidth="1"
                   />
                   <text
                     y={(vehicleLabelY[v.id] ?? (isPrimary ? -35 : 14)) + 13}
                     textAnchor="middle"
-                    fill="#f8fafc"
+                    fill="#1f2328"
                     fontSize="9.5"
                     fontWeight="700"
                   >
@@ -813,15 +990,44 @@ export default function CorridorMap({
         )}
       </div>
 
+        {/* Floating map buttons (full screen): layers and re-centre, like Google Maps */}
+        {isFull && !navMode && (
+          <div className="map-fabs">
+            <button
+              type="button"
+              className={`map-fab ${layersOpen ? 'active' : ''}`}
+              onClick={() => setLayersOpen((o) => !o)}
+              aria-label="Map type"
+              title="Map type"
+            >
+              <Layers size={20} />
+            </button>
+            {layersOpen && <div className="map-layers-menu">{mapLayerButtons}</div>}
+            {isOnline && (
+              <button
+                type="button"
+                className={`map-fab ${follow ? 'active' : ''}`}
+                onClick={() => (follow ? setFollow(false) : startFollowing())}
+                aria-label={follow ? 'Stop following' : 'Centre on my vehicle'}
+                title={follow ? 'Following your vehicle' : 'Centre on my vehicle'}
+              >
+                {follow ? <Navigation size={20} /> : <LocateFixed size={20} />}
+              </button>
+            )}
+          </div>
+        )}
+        {isFull && tileWarning}
       </div>
 
-      <div className="map-legend">
-        <span>🟢 Clear Road</span>
-        <span>🟡 Moderate Traffic</span>
-        <span>🔴 Heavy Congestion</span>
-        <span>🔵 Primary Vehicle</span>
-        <span>🚦 Live Signal Timers</span>
-      </div>
+      {!isFull && (
+        <div className="map-legend">
+          <span>🟢 Clear road</span>
+          <span>🟡 Moderate traffic</span>
+          <span>🔴 Heavy congestion</span>
+          <span>🔵 Your vehicle</span>
+          <span>🚦 Live signal timers</span>
+        </div>
+      )}
     </div>
   );
 }

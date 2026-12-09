@@ -7,33 +7,67 @@ import {
 } from '@shared/lockedData.js';
 import {
   advanceSimulationTick,
+  applyRealSignals,
   applyRoadDistance,
+  applyTravelMode,
   attemptVehicleLock,
-  buildRouteDefinition,
   clamp,
   computePreTravelPlan,
   createDefaultActiveRoute,
   createInitialSimulationState,
   enrichVehicle,
   getSignalState as computeSignalState,
+  wantsRealSignals,
 } from '@shared/simulation.js';
-import { measureRoadDistance } from '@shared/roadRoute.js';
+import { fetchRoadSignals, measureRoadDistance } from '@shared/roadRoute.js';
+import { buildRouteDefinitionAnywhere } from '@shared/geocode.js';
 import {
   authenticateDriver,
   createDriverRegistry,
   publicProfile,
   registerDriver,
+  updateDriverPhoto,
 } from '@shared/auth.js';
 
 const STORAGE_KEY = 'vegatha_ibox_offline_state_v1';
 const MODE_KEY = 'vegatha_ibox_mode_v1';
 const DRIVERS_KEY = 'vegatha_ibox_drivers_v1';
+const CAR_KEY = 'vegatha_ibox_car_v1';
+
+// Each browser tab is its own car on the server (own driver, route and fleet), so two
+// laptops — or two tabs on one laptop — can message each other over V2V.
+// sessionStorage keeps the car across reloads without sharing it with a second tab.
+function loadCarId() {
+  try {
+    let id = sessionStorage.getItem(CAR_KEY);
+    if (!id) {
+      id = `car-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      sessionStorage.setItem(CAR_KEY, id);
+    }
+    return id;
+  } catch {
+    return 'default';
+  }
+}
+const CAR_ID = loadCarId();
 
 let offlineState = loadOfflineState();
 let offlineDrivers = loadOfflineDrivers();
 upgradeOfflineRoadDistance();
-let transportMode = localStorage.getItem(MODE_KEY) || 'auto'; // 'auto' | 'offline' | 'api'
+// The live server when it answers, the offline copy when it doesn't. A demo switch used
+// to force one or the other; forget any choice it saved.
+try {
+  localStorage.removeItem(MODE_KEY);
+} catch {
+  // storage blocked: nothing saved to forget
+}
 let activeConnection = 'checking'; // 'api' | 'offline' | 'checking'
+// A busy phone (map, voice, Wi-Fi) can miss a poll or two. Within this window after the
+// server last answered, a failed poll keeps the last data instead of dropping to the
+// offline engine — whose separate, signed-out driver would bounce you to the login page.
+const API_GRACE_MS = 30000;
+let lastApiOkMs = 0;
+let lastApiUser = null; // the signed-in driver as the server last reported them
 let lastTickMs = Date.now();
 
 function loadOfflineState() {
@@ -53,7 +87,12 @@ function loadOfflineState() {
 // once OSRM answers (cached after the first lookup, so it also works offline later)
 function upgradeOfflineRoadDistance() {
   const route = offlineState.activeRoute;
-  if (!route || route.distanceSource === 'road') return;
+  if (!route) return;
+  // A saved route may already be measured but still carry simulated signals
+  if (route.distanceSource === 'road') {
+    upgradeOfflineSignals(route);
+    return;
+  }
   measureRoadDistance(route).then((roadM) => {
     if (offlineState.activeRoute !== route || !applyRoadDistance(route, roadM)) return;
     pushOfflineNotification(
@@ -62,6 +101,25 @@ function upgradeOfflineRoadDistance() {
       `${route.from} → ${route.to} measured on real roads: ${(roadM / 1000).toFixed(1)} km.`
     );
     persistOfflineState();
+    upgradeOfflineSignals(route);
+  });
+}
+
+// Then move the signals to where OpenStreetMap says the real traffic lights are
+function upgradeOfflineSignals(route) {
+  if (!wantsRealSignals(route)) return;
+  fetchRoadSignals(route).then((found) => {
+    if (offlineState.activeRoute !== route) return;
+    if (applyRealSignals(route, found)) {
+      pushOfflineNotification(
+        'green',
+        'Route Planner',
+        `${route.junctions.length} real traffic signals placed from OpenStreetMap (timings assigned).`
+      );
+      persistOfflineState();
+    } else if (found) {
+      pushOfflineNotification('amber', 'Route Planner', 'No mapped traffic signals on this road — keeping simulated ones.');
+    }
   });
 }
 
@@ -134,39 +192,36 @@ function pushOfflineNotification(level, moduleName, text) {
   if (offlineState.notifications.length > 35) offlineState.notifications.length = 35;
 }
 
-export function getTransportMode() {
-  return transportMode;
-}
-
-export function setTransportMode(mode) {
-  transportMode = mode;
-  localStorage.setItem(MODE_KEY, mode);
-}
-
 export function getActiveConnection() {
   return activeConnection;
 }
 
 async function apiFetch(path, options = {}) {
-  if (transportMode === 'offline') {
-    throw new Error('FORCED_OFFLINE');
-  }
+  // Polls fail fast so a dead server drops to offline quickly; calls that look up places
+  // or roads online (route planning, hazards, detours) pass a longer timeoutMs
+  const { timeoutMs = 4000, ...fetchOptions } = options;
+  const isPoll = !fetchOptions.method || fetchOptions.method === 'GET';
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 1400);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(path, {
-      ...options,
+      ...fetchOptions,
       signal: controller.signal,
       headers: {
         'Content-Type': 'application/json',
-        ...(options.headers || {}),
+        'X-Vegatha-Car': CAR_ID,
+        ...(fetchOptions.headers || {}),
       },
     });
     const data = await res.json().catch(() => ({}));
     activeConnection = 'api';
+    lastApiOkMs = Date.now();
+    if (data?.user) lastApiUser = data.user;
     return { status: res.status, ok: res.ok, data };
   } catch (err) {
-    if (transportMode === 'api') {
+    // A missed poll while the server was answering moments ago: not an outage yet
+    if (isPoll && Date.now() - lastApiOkMs < API_GRACE_MS) {
+      err.transient = true;
       throw err;
     }
     activeConnection = 'offline';
@@ -177,17 +232,10 @@ async function apiFetch(path, options = {}) {
 }
 
 async function withFallback(apiCall, offlineCall) {
-  if (transportMode === 'offline') {
-    activeConnection = 'offline';
-    tickOfflineIfNeeded();
-    return offlineCall();
-  }
   try {
     return await apiCall();
   } catch (err) {
-    if (transportMode === 'api' && err?.message !== 'FORCED_OFFLINE') {
-      throw err;
-    }
+    if (err?.transient) throw err;
     activeConnection = 'offline';
     tickOfflineIfNeeded();
     return offlineCall();
@@ -238,16 +286,21 @@ export const iboxApi = {
   async planRoute(payload) {
     return withFallback(
       async () =>
-        (await apiFetch('/api/route/plan', { method: 'POST', body: JSON.stringify(payload) })).data,
-      () => {
+        (await apiFetch('/api/route/plan', { method: 'POST', body: JSON.stringify(payload), timeoutMs: 25000 }))
+          .data,
+      async () => {
         const { from = 'Coimbatore', to = 'Chennai', cruiseSpeedKmh = 50, startDrive } = payload || {};
-        const routeDef = buildRouteDefinition(from, to);
+        const routeDef = await buildRouteDefinitionAnywhere(from, to, {
+          fromLatLng: payload?.fromLatLng,
+          toLatLng: payload?.toLatLng,
+        });
+        const primary = offlineState.fleet.find((v) => v.isPrimary);
         routeDef.cruiseSpeedKmh = clamp(Number(cruiseSpeedKmh) || 50, 20, 80);
+        applyTravelMode(routeDef, primary, payload?.travelMode);
         offlineState.activeRoute = routeDef;
         offlineState.tollPassed = false;
         upgradeOfflineRoadDistance();
 
-        const primary = offlineState.fleet.find((v) => v.isPrimary);
         if (primary) {
           primary.progress = 0;
           primary.direction = 1;
@@ -318,7 +371,8 @@ export const iboxApi = {
         return {
           simulated: true,
           serverTimeMs: nowMs,
-          simPace: offlineState.simPace || 'auto',
+          simPace: offlineState.simPace || '1x',
+          controls: offlineState.adminControls,
           vehicles: offlineState.fleet.map((v) =>
             enrichVehicle(v, nowMs, offlineState.adminControls, activeRoute)
           ),
@@ -330,7 +384,15 @@ export const iboxApi = {
   async getSession() {
     return withFallback(
       async () => (await apiFetch('/api/auth/session')).data,
-      () => ({ ok: true, simulated: true, user: offlineState.user })
+      () => {
+        // The server really is gone: carry its signed-in driver over to the offline engine
+        // rather than signing them out
+        if (!offlineState.user?.authenticated && lastApiUser?.authenticated) {
+          offlineState.user = structuredClone(lastApiUser);
+          persistOfflineState();
+        }
+        return { ok: true, simulated: true, user: offlineState.user };
+      }
     );
   },
 
@@ -353,7 +415,9 @@ export const iboxApi = {
 
   async register(payload) {
     return withFallback(
-      async () => (await apiFetch('/api/auth/register', { method: 'POST', body: JSON.stringify(payload) })).data,
+      async () =>
+        (await apiFetch('/api/auth/register', { method: 'POST', body: JSON.stringify(payload), timeoutMs: 8000 }))
+          .data,
       () => {
         const result = registerDriver(offlineDrivers, payload);
         if (!result.ok) return { ok: false, message: result.message };
@@ -361,6 +425,23 @@ export const iboxApi = {
         const user = signInOfflineDriver(result.account);
         pushOfflineNotification('green', 'Auth', `Licensed driver ${user.name} registered (offline).`);
         return { ok: true, simulated: true, user };
+      }
+    );
+  },
+
+  async updatePhoto(photo) {
+    return withFallback(
+      async () =>
+        (await apiFetch('/api/auth/photo', { method: 'POST', body: JSON.stringify({ photo }), timeoutMs: 8000 }))
+          .data,
+      () => {
+        if (!offlineState.user.authenticated) return { ok: false, message: 'Please log in first.' };
+        const result = updateDriverPhoto(offlineDrivers, offlineState.user.licenceNo, photo);
+        if (!result.ok) return { ok: false, message: result.message };
+        persistOfflineDrivers();
+        offlineState.user.photo = result.account.photo;
+        persistOfflineState();
+        return { ok: true, simulated: true, user: offlineState.user };
       }
     );
   },
@@ -418,6 +499,12 @@ export const iboxApi = {
         const primary = offlineState.fleet.find((v) => v.isPrimary);
         const activeRoute = offlineState.activeRoute || createDefaultActiveRoute();
         const routeLenM = activeRoute.totalLengthM || CORRIDOR_INFO.totalLengthM;
+        if (patch.endTrip && primary) {
+          if (offlineState.activeRoute) offlineState.activeRoute.ended = true;
+          primary.liveLocation = false;
+          primary.speedKmh = 0;
+          delete primary.waitingAtSignal;
+        }
 
         if (patch.simPace && ['auto', '1x', '10x', '50x'].includes(patch.simPace)) {
           offlineState.simPace = patch.simPace;
@@ -437,6 +524,10 @@ export const iboxApi = {
           if (patch.slopeDeg !== undefined) primary.slopeDeg = clamp(Number(patch.slopeDeg) || 0, 0, 35);
           if (patch.loadPct !== undefined) primary.loadPct = clamp(Number(patch.loadPct) || 0, 0, 150);
           if (patch.liveLocation !== undefined) primary.liveLocation = Boolean(patch.liveLocation);
+          if (patch.gpsMode !== undefined) {
+            primary.gpsMode = Boolean(patch.gpsMode);
+            if (primary.gpsMode) primary.direction = 1;
+          }
           if (patch.activeLoc && LOCKED_LOCATIONS[patch.activeLoc]) {
             primary.activeLoc = patch.activeLoc;
             if (!primary.liveLocation || patch.snapToLoc) {
@@ -524,14 +615,24 @@ export const iboxApi = {
         simulated: true,
         enabled: offlineState.adminControls.v2vBroadcast,
         messages: offlineState.v2vLog,
+        hazardAlerts: [], // other cars are only reachable through the server
+        emergencies: [],
+        carsOnline: 1,
       })
     );
   },
 
-  async pingV2V(message, level = 'amber') {
+  // `hazard` ({ place } or { atMyPosition: true }) pins the message to a spot on the road
+  async pingV2V(message, level = 'amber', hazard = null) {
     return withFallback(
       async () =>
-        (await apiFetch('/api/v2v/ping', { method: 'POST', body: JSON.stringify({ message, level }) })).data,
+        (
+          await apiFetch('/api/v2v/ping', {
+            method: 'POST',
+            body: JSON.stringify({ message, level, ...(hazard || {}) }),
+            timeoutMs: 20000,
+          })
+        ).data,
       () => {
         if (!offlineState.adminControls.v2vBroadcast) {
           return {
@@ -553,9 +654,27 @@ export const iboxApi = {
         offlineState.v2vLog.unshift(entry);
         pushOfflineNotification(level, 'V2V Mesh', `${entry.from}: ${entry.message}`);
         persistOfflineState();
-        return { ok: true, simulated: true, entry, messages: offlineState.v2vLog };
+        return { ok: true, simulated: true, entry, delivered: 0, messages: offlineState.v2vLog };
       }
     );
+  },
+
+  // Hazard alerts come from other cars through the server, so these have no offline twin
+  async avoidHazard(hazardId) {
+    const res = await apiFetch('/api/route/avoid', {
+      method: 'POST',
+      body: JSON.stringify({ hazardId }),
+      timeoutMs: 60000,
+    });
+    return res.data;
+  },
+
+  async dismissHazard(hazardId) {
+    const res = await apiFetch('/api/v2v/hazard/dismiss', {
+      method: 'POST',
+      body: JSON.stringify({ hazardId }),
+    });
+    return res.data;
   },
 
   async getSOS() {
@@ -573,13 +692,15 @@ export const iboxApi = {
     );
   },
 
-  async triggerSOS(reason, ambulancePriority = true) {
+  // `latLng` is the phone's GPS fix when it has one; other drivers see the SOS there
+  async triggerSOS(reason, ambulancePriority = true, latLng = null) {
     return withFallback(
       async () =>
         (
           await apiFetch('/api/sos/trigger', {
             method: 'POST',
-            body: JSON.stringify({ reason, ambulancePriority }),
+            body: JSON.stringify({ reason, ambulancePriority, latLng }),
+            timeoutMs: 20000,
           })
         ).data,
       () => {
@@ -617,6 +738,51 @@ export const iboxApi = {
         return { ok: true, simulated: true, sosState: offlineState.sosState };
       }
     );
+  },
+
+  // Nearby chat lives on the server (it is between drivers), so it has no offline copy
+  async getChat(latLng = null) {
+    try {
+      const q = latLng ? `?lat=${latLng[0]}&lng=${latLng[1]}` : '';
+      const res = await apiFetch(`/api/chat${q}`);
+      return res.ok ? res.data : { ok: false, offline: false, messages: [] };
+    } catch {
+      return { ok: false, offline: true, messages: [] };
+    }
+  },
+
+  // { kind: 'update' | 'lookingfor' | 'seen', text, image (data URL), replyTo, latLng }
+  async sendChat(payload) {
+    const res = await apiFetch('/api/chat', { method: 'POST', body: JSON.stringify(payload), timeoutMs: 20000 });
+    return res.data;
+  },
+
+  async reportChat(id) {
+    return (await apiFetch(`/api/chat/${encodeURIComponent(id)}/report`, { method: 'POST' })).data;
+  },
+
+  async deleteChat(id) {
+    return (await apiFetch(`/api/chat/${encodeURIComponent(id)}/delete`, { method: 'POST' })).data;
+  },
+
+  // Directions from where the car is now to a spot someone shared
+  async routeTo(latLng, label, fromLatLng = null) {
+    const res = await apiFetch('/api/route/to', {
+      method: 'POST',
+      body: JSON.stringify({ latLng, label, fromLatLng }),
+      timeoutMs: 20000,
+    });
+    return res.data;
+  },
+
+  // Another driver's SOS comes through the server, so going to help has no offline twin
+  async respondToSOS(emergencyId, fromLatLng = null) {
+    const res = await apiFetch('/api/sos/respond', {
+      method: 'POST',
+      body: JSON.stringify({ emergencyId, fromLatLng }),
+      timeoutMs: 20000,
+    });
+    return res.data;
   },
 
   async getFacilities() {
@@ -711,63 +877,5 @@ export const iboxApi = {
         return { ok: true, simulated: true, bill, overloaded, loadPct };
       }
     );
-  },
-
-  async getAdminState() {
-    return withFallback(
-      async () => (await apiFetch('/api/admin')).data,
-      () => {
-        const nowMs = Date.now();
-        const activeRoute = offlineState.activeRoute || createDefaultActiveRoute();
-        return {
-          simulated: true,
-          serverTimeMs: nowMs,
-          activeRoute,
-          controls: offlineState.adminControls,
-          vehicles: offlineState.fleet.map((v) =>
-            enrichVehicle(v, nowMs, offlineState.adminControls, activeRoute)
-          ),
-          signals: (activeRoute.junctions || JUNCTIONS).map((j) =>
-            computeSignalState(j, nowMs, offlineState.adminControls.ambulancePriorityMode)
-          ),
-          sosState: offlineState.sosState,
-          notifications: offlineState.notifications,
-          bills: offlineState.bills,
-        };
-      }
-    );
-  },
-
-  async toggleAdminFunction(key, value) {
-    return withFallback(
-      async () =>
-        (
-          await apiFetch('/api/admin/toggle', {
-            method: 'PATCH',
-            body: JSON.stringify({ key, value }),
-          })
-        ).data,
-      () => {
-        const nextVal = value !== undefined ? Boolean(value) : !offlineState.adminControls[key];
-        offlineState.adminControls[key] = nextVal;
-        pushOfflineNotification(nextVal ? 'green' : 'amber', 'Admin', `Function '${key}' set ${nextVal ? 'ON' : 'OFF'}.`);
-        persistOfflineState();
-        return { ok: true, simulated: true, controls: offlineState.adminControls };
-      }
-    );
-  },
-
-  async resetDemo() {
-    offlineState = createInitialSimulationState();
-    upgradeOfflineRoadDistance();
-    persistOfflineState();
-    if (transportMode !== 'offline') {
-      try {
-        await apiFetch('/api/demo/reset', { method: 'POST' });
-      } catch {
-        // offline reset already applied
-      }
-    }
-    return { ok: true };
   },
 };

@@ -1,10 +1,12 @@
 import cors from 'cors';
+import crypto from 'node:crypto';
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   CORRIDOR_INFO,
+  INITIAL_ADMIN_CONTROLS,
   JUNCTIONS,
   LOCKED_LOCATIONS,
   ROUTE_WAYPOINTS,
@@ -12,7 +14,9 @@ import {
 } from '../shared/lockedData.js';
 import {
   advanceSimulationTick,
+  applyRealSignals,
   applyRoadDistance,
+  applyTravelMode,
   attemptVehicleLock,
   buildRouteDefinition,
   clamp,
@@ -21,14 +25,31 @@ import {
   createInitialSimulationState,
   enrichVehicle,
   getSignalState,
+  haversineKm,
+  interpolateAlongRoute,
   validateLicenceNo,
+  wantsRealSignals,
 } from '../shared/simulation.js';
-import { measureRoadDistance } from '../shared/roadRoute.js';
+import {
+  buildGeometry,
+  fetchRoadSignals,
+  fetchRouteGeometry,
+  findDetour,
+  measureRoadDistance,
+  pointAtFraction,
+  projectOntoRoad,
+} from '../shared/roadRoute.js';
+import { buildRouteDefinitionAnywhere, geocodePlace, validLatLng } from '../shared/geocode.js';
+import { useLookupStore } from '../shared/lookupCache.js';
+import { createFileStore } from './fileStore.js';
+import { preloadMainRoutes } from './mainRoutes.js';
 import {
   authenticateDriver,
   createDriverRegistry,
+  licenceKey,
   publicProfile,
   registerDriver,
+  updateDriverPhoto,
 } from '../shared/auth.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -37,9 +58,34 @@ const __dirname = path.dirname(__filename);
 export function createApp() {
   const app = express();
   app.use(cors());
-  app.use(express.json());
+  app.use(express.json({ limit: '512kb' })); // room for a profile photo
 
-  let simState = createInitialSimulationState();
+  // Every laptop/tab is its own car with its own driver, route and fleet; the browser
+  // names its car in the X-Vegatha-Car header. Requests without one (smoke test, curl)
+  // share the 'default' car, which is how the server behaved before cars existed.
+  const cars = new Map();
+  // System switches the admin sets for every car (new cars and demo resets included)
+  const fleetControls = {};
+  const CAR_IDLE_MS = 2 * 60 * 60 * 1000;
+  function carFor(carId) {
+    const id = /^[\w-]{1,64}$/.test(carId || '') ? carId : 'default';
+    let car = cars.get(id);
+    if (!car) {
+      car = { id, sim: createInitialSimulationState(), lastSeenMs: Date.now() };
+      Object.assign(car.sim.adminControls, fleetControls);
+      cars.set(id, car);
+      upgradeToRoadDistance(car.sim);
+      restoreSession(car);
+    }
+    car.lastSeenMs = Date.now();
+    return car;
+  }
+  app.use('/api', (req, _res, next) => {
+    // The admin console watches every car; it isn't one itself
+    if (req.path.startsWith('/admin/')) return next();
+    req.car = carFor(req.get('X-Vegatha-Car'));
+    next();
+  });
 
   // Registered drivers persist across restarts (and demo resets) in a JSON file.
   // DRIVERS_FILE=off keeps them in memory only (used by the smoke test).
@@ -65,63 +111,293 @@ export function createApp() {
     }
   }
 
+  // Who is signed in on which car, kept on disk: a server restart (or a car idling out)
+  // must not throw a driver back to the login screen. Only logout or a demo reset ends it.
+  const sessionsFile = driversFile && path.resolve(path.dirname(driversFile), 'sessions.json');
+  let sessions = {};
+  if (sessionsFile && fs.existsSync(sessionsFile)) {
+    try {
+      sessions = JSON.parse(fs.readFileSync(sessionsFile, 'utf8'));
+    } catch (err) {
+      console.warn(`Could not read ${sessionsFile}; drivers will need to sign in again.`, err.message);
+    }
+  }
+  function saveSessions() {
+    if (!sessionsFile) return;
+    try {
+      fs.mkdirSync(path.dirname(sessionsFile), { recursive: true });
+      fs.writeFileSync(sessionsFile, JSON.stringify(sessions, null, 2));
+    } catch (err) {
+      console.warn(`Could not save sessions to ${sessionsFile}:`, err.message);
+    }
+  }
+  function rememberSession(car) {
+    const user = car.sim.user;
+    if (car.id === 'default') return; // the shared smoke-test / curl car
+    if (user?.authenticated) {
+      sessions[car.id] = { licenceNo: user.licenceNo, verificationMethods: user.verificationMethods, verified: Boolean(user.verified) };
+    } else {
+      delete sessions[car.id];
+    }
+    saveSessions();
+  }
+  function restoreSession(car) {
+    const saved = sessions[car.id];
+    const account = saved && drivers.find((a) => licenceKey(a.licenceNo) === licenceKey(saved.licenceNo));
+    if (!account) return;
+    const user = signInDriver(car.sim, account);
+    user.verified = Boolean(saved.verified);
+    if (saved.verificationMethods) user.verificationMethods = { ...saved.verificationMethods };
+  }
+
   // Start a session for an account: profile from the account, verification still pending
-  function signInDriver(account) {
-    simState.user = {
+  function signInDriver(sim, account) {
+    sim.user = {
       ...publicProfile(account),
       authenticated: true,
       verified: false,
       verificationMethods: { otp: false, fingerprint: false, face: false, qr: false },
     };
-    const primary = getPrimaryVehicle();
+    const primary = getPrimaryVehicle(sim);
     if (primary) {
       primary.driverName = account.name;
       primary.plate = account.vehiclePlate;
       if (VEHICLE_TYPES[account.vehicleType]) primary.vehicleType = account.vehicleType;
     }
-    return simState.user;
+    return sim.user;
+  }
+
+  // Road shapes, real signals and place lookups are slow to fetch (minutes for a long
+  // highway), so keep them on disk: a route looked up once is instant from then on.
+  // LOOKUP_CACHE_FILE=off keeps them in memory only (used by the smoke test).
+  if (process.env.LOOKUP_CACHE_FILE !== 'off') {
+    useLookupStore(
+      createFileStore(process.env.LOOKUP_CACHE_FILE || path.resolve(__dirname, 'data/lookup-cache.json'))
+    );
   }
 
   // Swap the route's estimated length for its real driving distance once OSRM answers.
   // Runs in the background: the route is usable immediately and upgrades in place.
-  function upgradeToRoadDistance() {
-    const route = simState.activeRoute;
+  function upgradeToRoadDistance(sim) {
+    const route = sim.activeRoute;
     if (!route || route.distanceSource === 'road' || process.env.ROAD_DISTANCE === 'off') return;
     measureRoadDistance(route).then((roadM) => {
-      if (simState.activeRoute !== route || !applyRoadDistance(route, roadM)) return;
-      pushNotification(
+      if (sim.activeRoute !== route || !applyRoadDistance(route, roadM)) return;
+      pushNotification(sim, 
         'green',
         'Route Planner',
         `${route.from} → ${route.to} measured on real roads: ${(roadM / 1000).toFixed(1)} km.`
       );
+      upgradeToRealSignals(sim, route);
+    }).catch((err) => console.warn('Road distance lookup failed:', err.message));
+  }
+
+  // Then move the signals to where OpenStreetMap says the real traffic lights are
+  function upgradeToRealSignals(sim, route) {
+    if (!wantsRealSignals(route)) return;
+    route.signalLookup = 'pending';
+    fetchRoadSignals(route).then((found) => {
+      route.signalLookup = found ? 'done' : 'failed';
+      if (sim.activeRoute !== route) return;
+      if (applyRealSignals(route, found)) {
+        const note = route.signalSource === 'mixed' ? ' (a few stretches estimated)' : '';
+        pushNotification(sim, 'green', 'Route Planner', `${route.junctions.length} traffic signals on this road${note}.`);
+      } else if (found) {
+        pushNotification(sim, 'amber', 'Route Planner', 'No mapped traffic signals on this road — keeping simulated ones.');
+      }
+    }).catch((err) => {
+      route.signalLookup = 'failed';
+      console.warn('Signal lookup failed:', err.message);
     });
   }
-  upgradeToRoadDistance();
-
   function nowTimeStr() {
     return new Date().toTimeString().slice(0, 8);
   }
 
-  function pushNotification(level, moduleName, text) {
-    simState.notifications.unshift({
+  function pushNotification(sim, level, moduleName, text) {
+    sim.notifications.unshift({
       id: `N-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       level,
       module: moduleName,
       text,
       timestamp: nowTimeStr(),
     });
-    if (simState.notifications.length > 35) simState.notifications.length = 35;
+    if (sim.notifications.length > 35) sim.notifications.length = 35;
   }
 
-  function getPrimaryVehicle() {
-    return simState.fleet.find((v) => v.isPrimary) || simState.fleet[0];
+  function getPrimaryVehicle(sim) {
+    return sim.fleet.find((v) => v.isPrimary) || sim.fleet[0];
   }
 
   // Background simulation loop (500ms tick for smooth km & meter countdown)
+  // Express 4 doesn't catch rejected async handlers; an unhandled rejection would stop Node
+  const safe = (handler) => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
+
   const tickHandle = setInterval(() => {
-    advanceSimulationTick(simState, 0.5);
+    const now = Date.now();
+    for (const car of cars.values()) {
+      // A closed laptop's car stops costing anything after a while
+      if (car.id !== 'default' && now - car.lastSeenMs > CAR_IDLE_MS) {
+        cars.delete(car.id);
+        clearEmergency(car.id);
+        continue;
+      }
+      advanceSimulationTick(car.sim, 0.5);
+    }
   }, 500);
   if (typeof tickHandle.unref === 'function') tickHandle.unref();
+
+  // --- V2V hazard hub: alerts travel between cars (laptops) ---
+  // A hazard is a message pinned to a spot. It reaches every other car whose route passes
+  // that spot still ahead of it, including cars that plan such a route later.
+  const hazards = [];
+  const HAZARD_TTL_MS = 60 * 60 * 1000;
+  const HAZARD_ON_ROUTE_M = 400; // how close to the road a hazard must be to block it
+  const CAR_ONLINE_MS = 30 * 1000;
+
+  function activeHazards() {
+    const now = Date.now();
+    for (let i = hazards.length - 1; i >= 0; i--) {
+      if (now - hazards[i].createdAtMs > HAZARD_TTL_MS) hazards.splice(i, 1);
+    }
+    return hazards;
+  }
+
+  // Real road shape when online; the waypoint line otherwise (offline smoke tests)
+  async function routeGeometryFor(route) {
+    const geom = process.env.ROAD_DISTANCE === 'off' ? null : await fetchRouteGeometry(route);
+    return geom || buildGeometry(route.waypoints.map((w) => w.latLng), route.totalLengthM);
+  }
+
+  function driverLabel(sim) {
+    const primary = getPrimaryVehicle(sim);
+    return `${sim.user?.name || 'Driver'} (${primary?.plate || primary?.id || 'iBox'})`;
+  }
+
+  /** Delivers a hazard to a car if its route passes the spot ahead of it. */
+  async function offerHazard(car, hazard) {
+    const sim = car.sim;
+    const route = sim.activeRoute;
+    const primary = getPrimaryVehicle(sim);
+    if (!route || !primary || car.id === hazard.fromCarId) return false;
+    if (sim.hazardAlerts?.some((a) => a.hazardId === hazard.id)) return false;
+
+    const geom = await routeGeometryFor(route);
+    if (car.sim !== sim || sim.activeRoute !== route) return false; // re-planned meanwhile
+    if (sim.hazardAlerts?.some((a) => a.hazardId === hazard.id)) return false;
+    const { alongM, offM } = projectOntoRoad(geom, hazard.latLng);
+    if (offM > HAZARD_ON_ROUTE_M) return false;
+    const aheadFraction = (alongM / geom.lengthM - primary.progress) * (primary.direction >= 0 ? 1 : -1);
+    if (aheadFraction <= 0) return false; // already driven past it
+
+    const aheadM = Math.round(aheadFraction * route.totalLengthM);
+    sim.hazardAlerts = sim.hazardAlerts || [];
+    sim.hazardAlerts.unshift({
+      hazardId: hazard.id,
+      from: hazard.from,
+      message: hazard.message,
+      place: hazard.place,
+      latLng: hazard.latLng,
+      aheadM,
+      status: 'new', // 'new' | 'rerouted' | 'dismissed'
+      receivedAt: nowTimeStr(),
+    });
+    sim.v2vLog.unshift({
+      id: `V2V-HZ-${hazard.id}`,
+      from: hazard.from,
+      to: 'Your route',
+      level: 'red',
+      message: `${hazard.message} (${hazard.place}, ${(aheadM / 1000).toFixed(1)} km ahead)`,
+      timestamp: nowTimeStr(),
+    });
+    pushNotification(sim, 'red', 'V2V Hazard', `${hazard.place} ahead: ${hazard.message}`);
+    return true;
+  }
+
+  /** After a car changes route, hand it any live hazard on the new road. */
+  function offerActiveHazards(car) {
+    for (const hazard of activeHazards()) {
+      offerHazard(car, hazard).catch((err) => console.warn('Hazard check failed:', err.message));
+    }
+  }
+
+  /** Where the hazard is: the sender's own position, given coordinates, or a place name. */
+  async function locateHazard(sim, { place, latLng, atMyPosition }) {
+    if (atMyPosition) {
+      const route = sim.activeRoute;
+      const primary = getPrimaryVehicle(sim);
+      if (!route || !primary) return null;
+      const geom = await routeGeometryFor(route);
+      return {
+        latLng: pointAtFraction(geom, primary.progress),
+        place: place || `${route.from} → ${route.to} road`,
+      };
+    }
+    if (Array.isArray(latLng) && latLng.length === 2 && latLng.every(Number.isFinite)) {
+      return { latLng, place: place || `${latLng[0].toFixed(4)}, ${latLng[1].toFixed(4)}` };
+    }
+    if (place && process.env.ROAD_DISTANCE !== 'off') {
+      const found = await geocodePlace(place);
+      if (found) return { latLng: found.latLng, place };
+    }
+    return null;
+  }
+
+  // --- SOS hub: a driver's emergency shows on every other car's map ---
+  // One live SOS per car, pinned where that car stopped, until its driver clears it.
+  // Other drivers see the pin, how far away it is, and can head there to help.
+  const emergencies = new Map(); // carId -> emergency
+
+  /** Where a car is along its route, from the waypoint line (cheap enough for every poll). */
+  function approxPosition(sim) {
+    const route = sim.activeRoute;
+    const primary = getPrimaryVehicle(sim);
+    if (!route || !primary) return null;
+    return interpolateAlongRoute(primary.progress, route.waypoints, route.totalLengthM).latLng;
+  }
+
+  function formatKmAway(km) {
+    return km < 1 ? `${Math.round(km * 1000)} m away` : `${km.toFixed(1)} km away`;
+  }
+
+  /** Other cars' live emergencies, nearest first, as this car sees them. */
+  function emergenciesFor(car) {
+    const me = approxPosition(car.sim);
+    return [...emergencies.values()]
+      .filter((e) => e.fromCarId !== car.id)
+      .map((e) => ({
+        id: e.id,
+        from: e.from,
+        phone: e.phone,
+        reason: e.reason,
+        place: e.place,
+        latLng: e.latLng,
+        triggeredAt: e.triggeredAt,
+        distanceKm: me ? Number(haversineKm(me, e.latLng).toFixed(2)) : null,
+        responders: e.responders.length,
+        responding: e.responders.some((r) => r.carId === car.id),
+      }))
+      .sort((a, b) => (a.distanceKm ?? Infinity) - (b.distanceKm ?? Infinity));
+  }
+
+  /** A driver who plans some other trip is no longer on the way to help. */
+  function dropResponder(carId) {
+    for (const e of emergencies.values()) {
+      e.responders = e.responders.filter((r) => r.carId !== carId);
+    }
+  }
+
+  /** Ends a car's SOS (cleared, signed out, reset or gone) and tells the drivers coming to help. */
+  function clearEmergency(carId, why = 'SOS cleared') {
+    dropResponder(carId);
+    const emergency = emergencies.get(carId);
+    if (!emergency) return;
+    emergencies.delete(carId);
+    for (const r of emergency.responders) {
+      const helper = cars.get(r.carId);
+      if (helper) pushNotification(helper.sim, 'green', 'SOS', `${why}: ${emergency.from} no longer needs help.`);
+    }
+  }
 
   // --- Health ---
   app.get('/api/health', (_req, res) => {
@@ -136,64 +412,86 @@ export function createApp() {
   });
 
   // --- Modules 1 & 2: Auth & Mock Verification ---
-  app.get('/api/auth/session', (_req, res) => {
-    res.json({ ok: true, simulated: true, user: simState.user });
+  app.get('/api/auth/session', (req, res) => {
+    const sim = req.car.sim;
+    res.json({ ok: true, simulated: true, user: sim.user });
   });
 
   app.post('/api/auth/login', (req, res) => {
+    const sim = req.car.sim;
     const { licenceNo, password } = req.body || {};
     const result = authenticateDriver(drivers, licenceNo, password);
     if (!result.ok) {
       return res.status(result.status).json({ ok: false, message: result.message });
     }
-    const user = signInDriver(result.account);
-    pushNotification('green', 'Auth', `Licensed driver ${user.name} (${user.licenceNo}) signed in.`);
+    const user = signInDriver(sim, result.account);
+    rememberSession(req.car);
+    pushNotification(sim, 'green', 'Auth', `Licensed driver ${user.name} (${user.licenceNo}) signed in.`);
     res.json({ ok: true, simulated: true, user });
   });
 
   app.post('/api/auth/register', (req, res) => {
+    const sim = req.car.sim;
     const result = registerDriver(drivers, req.body || {});
     if (!result.ok) {
       return res.status(result.status).json({ ok: false, message: result.message });
     }
     saveDrivers();
-    const user = signInDriver(result.account);
-    pushNotification('green', 'Auth', `New licensed driver registered: ${user.name} (${user.licenceNo}).`);
+    const user = signInDriver(sim, result.account);
+    rememberSession(req.car);
+    pushNotification(sim, 'green', 'Auth', `New licensed driver registered: ${user.name} (${user.licenceNo}).`);
     res.json({ ok: true, simulated: true, user });
   });
 
+  app.post('/api/auth/photo', (req, res) => {
+    const sim = req.car.sim;
+    if (!sim.user.authenticated) {
+      return res.status(401).json({ ok: false, message: 'Please log in first.' });
+    }
+    const result = updateDriverPhoto(drivers, sim.user.licenceNo, req.body?.photo);
+    if (!result.ok) return res.status(result.status).json({ ok: false, message: result.message });
+    saveDrivers();
+    sim.user.photo = result.account.photo;
+    res.json({ ok: true, simulated: true, user: sim.user });
+  });
+
   app.post('/api/auth/verify', (req, res) => {
-    if (!simState.user.authenticated) {
+    const sim = req.car.sim;
+    if (!sim.user.authenticated) {
       return res.status(401).json({ ok: false, message: 'Please log in or sign up first.' });
     }
     const { method = 'otp', code } = req.body || {};
     if (method === 'otp' && String(code || '').trim() !== '1234') {
       return res.status(400).json({ ok: false, message: 'Demo OTP is 1234.' });
     }
-    if (simState.user.verificationMethods && method in simState.user.verificationMethods) {
-      simState.user.verificationMethods[method] = true;
+    if (sim.user.verificationMethods && method in sim.user.verificationMethods) {
+      sim.user.verificationMethods[method] = true;
     }
-    simState.user.verified = true;
-    pushNotification('green', 'Verification', `Mock ${method.toUpperCase()} verification completed.`);
-    res.json({ ok: true, simulated: true, method, user: simState.user });
+    sim.user.verified = true;
+    rememberSession(req.car);
+    pushNotification(sim, 'green', 'Verification', `Mock ${method.toUpperCase()} verification completed.`);
+    res.json({ ok: true, simulated: true, method, user: sim.user });
   });
 
-  app.post('/api/auth/logout', (_req, res) => {
-    simState.user.authenticated = false;
-    simState.user.verified = false;
-    simState.user.verificationMethods = { otp: false, fingerprint: false, face: false, qr: false };
-    pushNotification('amber', 'Auth', `Driver ${simState.user.name} signed out.`);
-    res.json({ ok: true, simulated: true, user: simState.user });
+  app.post('/api/auth/logout', (req, res) => {
+    const sim = req.car.sim;
+    sim.user.authenticated = false;
+    sim.user.verified = false;
+    sim.user.verificationMethods = { otp: false, fingerprint: false, face: false, qr: false };
+    rememberSession(req.car);
+    pushNotification(sim, 'amber', 'Auth', `Driver ${sim.user.name} signed out.`);
+    res.json({ ok: true, simulated: true, user: sim.user });
   });
 
   // --- Module 3 & 7: Locked Corridor & From/To Route Planner ---
-  app.get('/api/corridor', (_req, res) => {
-    const activeRoute = simState.activeRoute || createDefaultActiveRoute();
+  app.get('/api/corridor', (req, res) => {
+    const sim = req.car.sim;
+    const activeRoute = sim.activeRoute || createDefaultActiveRoute();
     const preTravelPlan = computePreTravelPlan(
       activeRoute,
       activeRoute.cruiseSpeedKmh || 50,
       Date.now(),
-      simState.adminControls.ambulancePriorityMode
+      sim.adminControls.ambulancePriorityMode
     );
     res.json({
       simulated: true,
@@ -206,15 +504,17 @@ export function createApp() {
     });
   });
 
-  app.post('/api/route/plan', (req, res) => {
-    const { from = 'Coimbatore', to = 'Chennai', cruiseSpeedKmh = 50, startDrive } = req.body || {};
-    const routeDef = buildRouteDefinition(from, to);
+  /** Makes `routeDef` the car's trip from its start line; returns the pre-travel plan. */
+  function startRoute(car, routeDef, { cruiseSpeedKmh = 50, startDrive, travelMode } = {}) {
+    const sim = car.sim;
+    const primary = getPrimaryVehicle(sim);
     routeDef.cruiseSpeedKmh = clamp(Number(cruiseSpeedKmh) || 50, 20, 80);
-    simState.activeRoute = routeDef;
-    simState.tollPassed = false;
-    upgradeToRoadDistance();
+    applyTravelMode(routeDef, primary, travelMode);
+    sim.activeRoute = routeDef;
+    sim.tollPassed = false;
+    upgradeToRoadDistance(sim);
+    offerActiveHazards(car);
 
-    const primary = getPrimaryVehicle();
     if (primary) {
       primary.progress = 0;
       primary.direction = 1;
@@ -233,13 +533,27 @@ export function createApp() {
       routeDef,
       routeDef.cruiseSpeedKmh,
       Date.now(),
-      simState.adminControls.ambulancePriorityMode
+      sim.adminControls.ambulancePriorityMode
     );
-    pushNotification(
+    pushNotification(sim, 
       'green',
       'Route Planner',
       `Planned ${routeDef.from} → ${routeDef.to} (${plan.totalDistanceLabel}, ${plan.totalSignals} simulated signals).`
     );
+
+    return plan;
+  }
+
+  app.post('/api/route/plan', safe(async (req, res) => {
+    const { from = 'Coimbatore', to = 'Chennai', cruiseSpeedKmh = 50, startDrive, fromLatLng, toLatLng, travelMode } =
+      req.body || {};
+    // Offline smoke tests never reach the geocoder, so unknown places keep their default position
+    const routeDef =
+      process.env.ROAD_DISTANCE === 'off'
+        ? buildRouteDefinition(from, to)
+        : await buildRouteDefinitionAnywhere(from, to, { fromLatLng, toLatLng });
+    dropResponder(req.car.id);
+    const plan = startRoute(req.car, routeDef, { cruiseSpeedKmh, startDrive, travelMode });
 
     res.json({
       ok: true,
@@ -247,60 +561,136 @@ export function createApp() {
       activeRoute: routeDef,
       plan,
     });
-  });
+  }));
+
+  // Re-plan from where the car is now to its destination, around a hazard's spot
+  app.post('/api/route/avoid', safe(async (req, res) => {
+    const car = req.car;
+    const sim = car.sim;
+    const alert = (sim.hazardAlerts || []).find((a) => a.hazardId === req.body?.hazardId);
+    const route = sim.activeRoute;
+    const primary = getPrimaryVehicle(sim);
+    if (!alert || !route || !primary) {
+      return res.status(404).json({ ok: false, message: 'Hazard alert not found' });
+    }
+
+    const geom = await routeGeometryFor(route);
+    const start = pointAtFraction(geom, primary.progress);
+    const heading = primary.direction >= 0;
+    const end = (heading ? route.waypoints[route.waypoints.length - 1] : route.waypoints[0]).latLng;
+    const destName = heading ? route.to : route.from;
+    const detour =
+      process.env.ROAD_DISTANCE === 'off' ? null : await findDetour(start, end, alert.latLng);
+    if (!detour) {
+      return res.status(409).json({
+        ok: false,
+        simulated: true,
+        message: `No alternate road found around ${alert.place}. Slow down and follow police diversions.`,
+      });
+    }
+    if (car.sim !== sim || sim.activeRoute !== route) {
+      return res.status(409).json({ ok: false, message: 'Route changed while finding a detour — try again.' });
+    }
+
+    const next = buildRouteDefinition('Current position', destName, {
+      from: { latLng: start },
+      to: { latLng: end },
+    });
+    next.id = `custom-detour-${Date.now()}`;
+    next.title = `Detour to ${destName} avoiding ${alert.place}`;
+    next.viaPoints = detour.via;
+    next.avoiding = { hazardId: alert.hazardId, place: alert.place };
+    next.cruiseSpeedKmh = route.cruiseSpeedKmh;
+    sim.activeRoute = next;
+    sim.tollPassed = false;
+    primary.progress = 0;
+    primary.direction = 1;
+    delete primary.waitingAtSignal;
+    alert.status = 'rerouted';
+    upgradeToRoadDistance(sim);
+    offerActiveHazards(car);
+
+    const extraKm = (detour.distanceM - detour.directM) / 1000;
+    pushNotification(
+      sim,
+      'green',
+      'Route Planner',
+      `Rerouted around ${alert.place}: ${(detour.distanceM / 1000).toFixed(1)} km to ${destName}` +
+        (extraKm > 0.5 ? ` (+${extraKm.toFixed(1)} km).` : '.')
+    );
+    // Let the driver who raised the alert see it worked
+    const hazard = hazards.find((h) => h.id === alert.hazardId);
+    const sender = hazard && cars.get(hazard.fromCarId);
+    if (sender) {
+      sender.sim.v2vLog.unshift({
+        id: `V2V-ACK-${Date.now()}`,
+        from: driverLabel(sim),
+        to: 'You',
+        level: 'green',
+        message: `Took an alternate route around ${alert.place} — thanks for the alert.`,
+        timestamp: nowTimeStr(),
+      });
+      pushNotification(sender.sim, 'green', 'V2V Mesh', `${driverLabel(sim)} rerouted around ${alert.place}.`);
+    }
+
+    res.json({ ok: true, simulated: true, activeRoute: next, detour });
+  }));
 
   // --- Module 6: Traffic Signal Simulation ---
-  app.get('/api/signals', (_req, res) => {
+  app.get('/api/signals', (req, res) => {
+    const sim = req.car.sim;
     const nowMs = Date.now();
-    const activeRoute = simState.activeRoute || createDefaultActiveRoute();
+    const activeRoute = sim.activeRoute || createDefaultActiveRoute();
     const junctions = activeRoute.junctions || JUNCTIONS;
     const signals = junctions.map((j) =>
-      getSignalState(j, nowMs, simState.adminControls.ambulancePriorityMode)
+      getSignalState(j, nowMs, sim.adminControls.ambulancePriorityMode)
     );
     res.json({
       simulated: true,
       serverTimeMs: nowMs,
-      ambulancePriorityMode: simState.adminControls.ambulancePriorityMode,
+      ambulancePriorityMode: sim.adminControls.ambulancePriorityMode,
       signals,
     });
   });
 
   app.get('/api/signals/:id', (req, res) => {
-    const activeRoute = simState.activeRoute || createDefaultActiveRoute();
+    const sim = req.car.sim;
+    const activeRoute = sim.activeRoute || createDefaultActiveRoute();
     const junctions = activeRoute.junctions || JUNCTIONS;
     const j = junctions.find((item) => item.id === req.params.id);
     if (!j) return res.status(404).json({ ok: false, message: 'Junction not found' });
     res.json({
       simulated: true,
-      signal: getSignalState(j, Date.now(), simState.adminControls.ambulancePriorityMode),
+      signal: getSignalState(j, Date.now(), sim.adminControls.ambulancePriorityMode),
     });
   });
 
   // --- Module 3, 4, 7, 8: Vehicles & Telemetry ---
-  app.get('/api/vehicles', (_req, res) => {
+  app.get('/api/vehicles', (req, res) => {
+    const sim = req.car.sim;
     const nowMs = Date.now();
-    const activeRoute = simState.activeRoute || createDefaultActiveRoute();
-    const vehicles = simState.fleet.map((v) =>
-      enrichVehicle(v, nowMs, simState.adminControls, activeRoute)
+    const activeRoute = sim.activeRoute || createDefaultActiveRoute();
+    const vehicles = sim.fleet.map((v) =>
+      enrichVehicle(v, nowMs, sim.adminControls, activeRoute)
     );
     res.json({
       simulated: true,
       serverTimeMs: nowMs,
-      simPace: simState.simPace || 'auto',
+      simPace: sim.simPace || '1x',
+      controls: sim.adminControls,
       vehicles,
     });
   });
 
-  app.patch('/api/vehicle/telemetry', (req, res) => {
-    const primary = getPrimaryVehicle();
-    if (!primary) return res.status(404).json({ ok: false, message: 'Primary vehicle missing' });
-
-    const body = req.body || {};
-    const activeRoute = simState.activeRoute || createDefaultActiveRoute();
+  /** Applies a telemetry change (the phone's GPS or the admin's sensor simulator) to a car. */
+  function applyTelemetry(sim, body = {}) {
+    const primary = getPrimaryVehicle(sim);
+    if (!primary) return null;
+    const activeRoute = sim.activeRoute || createDefaultActiveRoute();
     const routeLenM = activeRoute.totalLengthM || CORRIDOR_INFO.totalLengthM;
 
     if (body.simPace && ['auto', '1x', '10x', '50x'].includes(body.simPace)) {
-      simState.simPace = body.simPace;
+      sim.simPace = body.simPace;
     }
     if (body.vehicleType && VEHICLE_TYPES[body.vehicleType]) primary.vehicleType = body.vehicleType;
     if (body.speedKmh !== undefined) {
@@ -316,6 +706,19 @@ export function createApp() {
     if (body.slopeDeg !== undefined) primary.slopeDeg = clamp(Number(body.slopeDeg) || 0, 0, 35);
     if (body.loadPct !== undefined) primary.loadPct = clamp(Number(body.loadPct) || 0, 0, 150);
     if (body.liveLocation !== undefined) primary.liveLocation = Boolean(body.liveLocation);
+    // Navigation cancelled or finished: the trip is over (no Resume, not even after signing in
+    // again). The car stays where it is; planning a route starts a fresh trip.
+    if (body.endTrip) {
+      if (sim.activeRoute) sim.activeRoute.ended = true;
+      primary.liveLocation = false;
+      primary.speedKmh = 0;
+      delete primary.waitingAtSignal;
+      delete primary.cruiseKmh;
+    }
+    if (body.gpsMode !== undefined) {
+      primary.gpsMode = Boolean(body.gpsMode);
+      if (primary.gpsMode) primary.direction = 1; // GPS fixes are placed along the planned direction
+    }
 
     if (body.activeLoc && LOCKED_LOCATIONS[body.activeLoc]) {
       primary.activeLoc = body.activeLoc;
@@ -356,152 +759,488 @@ export function createApp() {
       primary.speedKmh = 0;
     }
 
-    const enriched = enrichVehicle(primary, Date.now(), simState.adminControls, activeRoute);
+    const enriched = enrichVehicle(primary, Date.now(), sim.adminControls, activeRoute);
     if (enriched.safety.overallLevel === 'red') {
       const topAlert = enriched.safety.alerts[0];
-      if (topAlert) pushNotification('red', 'Safety', `${primary.plate}: ${topAlert.title}`);
+      if (topAlert) pushNotification(sim, 'red', 'Safety', `${primary.plate}: ${topAlert.title}`);
     }
 
-    res.json({ ok: true, simulated: true, vehicle: enriched });
+    return enriched;
+  }
+
+  app.patch('/api/vehicle/telemetry', (req, res) => {
+    const vehicle = applyTelemetry(req.car.sim, req.body || {});
+    if (!vehicle) return res.status(404).json({ ok: false, message: 'Primary vehicle missing' });
+    res.json({ ok: true, simulated: true, vehicle });
   });
 
   // --- Module 5: Safety Lock Interlock ---
   app.post('/api/vehicle/lock', (req, res) => {
-    const primary = getPrimaryVehicle();
+    const sim = req.car.sim;
+    const primary = getPrimaryVehicle(sim);
     if (!primary) return res.status(404).json({ ok: false, message: 'Primary vehicle missing' });
 
     const wantLocked = req.body?.locked !== undefined ? Boolean(req.body.locked) : !primary.locked;
     const result = attemptVehicleLock(primary, wantLocked);
 
     if (!result.ok) {
-      pushNotification('red', 'Lock Interlock', result.reason);
+      pushNotification(sim, 'red', 'Lock Interlock', result.reason);
       return res.status(409).json({
         ...result,
         simulated: true,
-        vehicle: enrichVehicle(primary, Date.now(), simState.adminControls, simState.activeRoute),
+        vehicle: enrichVehicle(primary, Date.now(), sim.adminControls, sim.activeRoute),
       });
     }
 
     primary.locked = result.locked;
     if (primary.locked) primary.speedKmh = 0;
-    pushNotification('green', 'Lock Interlock', result.reason);
+    pushNotification(sim, 'green', 'Lock Interlock', result.reason);
 
     res.json({
       ...result,
       simulated: true,
-      vehicle: enrichVehicle(primary, Date.now(), simState.adminControls, simState.activeRoute),
+      vehicle: enrichVehicle(primary, Date.now(), sim.adminControls, sim.activeRoute),
     });
   });
 
   // --- Module 8: V2V Messaging ---
-  app.get('/api/v2v', (_req, res) => {
-    res.json({ simulated: true, enabled: simState.adminControls.v2vBroadcast, messages: simState.v2vLog });
+  app.get('/api/v2v', (req, res) => {
+    const sim = req.car.sim;
+    const live = new Set(activeHazards().map((h) => h.id));
+    const now = Date.now();
+    res.json({
+      simulated: true,
+      enabled: sim.adminControls.v2vBroadcast,
+      messages: sim.v2vLog,
+      hazardAlerts: (sim.hazardAlerts || []).filter((a) => live.has(a.hazardId)),
+      emergencies: emergenciesFor(req.car),
+      carsOnline: [...cars.values()].filter((c) => now - c.lastSeenMs < CAR_ONLINE_MS).length,
+    });
   });
 
-  app.post('/api/v2v/ping', (req, res) => {
-    if (!simState.adminControls.v2vBroadcast) {
+  // A broadcast reaches every other car. With a place (or the sender's position) it is
+  // a road hazard and only reaches cars whose route passes that spot ahead of them.
+  app.post('/api/v2v/ping', safe(async (req, res) => {
+    const car = req.car;
+    const sim = car.sim;
+    if (!sim.adminControls.v2vBroadcast) {
       return res.status(409).json({
         ok: false,
         simulated: true,
         message: 'V2V Mesh is muted by admin — broadcast not sent.',
-        messages: simState.v2vLog,
+        messages: sim.v2vLog,
       });
     }
-    const { message, level = 'amber', to = 'Nearby Corridor Units' } = req.body || {};
-    const primary = getPrimaryVehicle();
+    const { level = 'amber', latLng, atMyPosition } = req.body || {};
+    const place = String(req.body?.place || '').trim();
+    const message =
+      String(req.body?.message || '').trim() || 'Hazard braking alert broadcasted to nearby vehicles.';
+    const from = driverLabel(sim);
+    const isHazard = Boolean(place || latLng || atMyPosition);
+
+    let delivered = 0;
+    let to = 'All connected vehicles';
+    if (isHazard) {
+      const spot = await locateHazard(sim, { place, latLng, atMyPosition });
+      if (!spot) {
+        return res.status(400).json({
+          ok: false,
+          simulated: true,
+          message: `Couldn't find "${place}" on the map — try a nearby town or landmark.`,
+        });
+      }
+      const hazard = {
+        id: `HZ-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        fromCarId: car.id,
+        from,
+        message,
+        place: spot.place,
+        latLng: spot.latLng,
+        createdAtMs: Date.now(),
+      };
+      hazards.push(hazard);
+      const results = await Promise.all([...cars.values()].map((c) => offerHazard(c, hazard)));
+      delivered = results.filter(Boolean).length;
+      to = `Vehicles heading through ${spot.place}`;
+    } else {
+      for (const other of cars.values()) {
+        if (other === car) continue;
+        other.sim.v2vLog.unshift({
+          id: `V2V-${Date.now()}-${other.id}`,
+          from,
+          to: 'You',
+          level,
+          message,
+          timestamp: nowTimeStr(),
+        });
+        pushNotification(other.sim, level, 'V2V Mesh', `${from}: ${message}`);
+        delivered++;
+      }
+    }
+
     const entry = {
       id: `V2V-${Date.now()}`,
-      from: `${primary.id} (${primary.callsign})`,
+      from: 'You',
       to,
-      level,
-      message: message || 'Hazard braking alert broadcasted to nearby vehicles.',
+      level: isHazard ? 'red' : level,
+      message: `${message} — reached ${delivered} vehicle${delivered === 1 ? '' : 's'}`,
       timestamp: nowTimeStr(),
     };
-    simState.v2vLog.unshift(entry);
-    pushNotification(level, 'V2V Mesh', `${entry.from} → ${entry.to}: ${entry.message}`);
-    res.json({ ok: true, simulated: true, entry, messages: simState.v2vLog });
+    sim.v2vLog.unshift(entry);
+    pushNotification(sim, entry.level, 'V2V Mesh', `Sent to ${to}: ${message} (${delivered} reached)`);
+    res.json({ ok: true, simulated: true, entry, delivered, messages: sim.v2vLog });
+  }));
+
+  app.post('/api/v2v/hazard/dismiss', (req, res) => {
+    const sim = req.car.sim;
+    const alert = (sim.hazardAlerts || []).find((a) => a.hazardId === req.body?.hazardId);
+    if (!alert) return res.status(404).json({ ok: false, message: 'Hazard alert not found' });
+    alert.status = 'dismissed';
+    res.json({ ok: true, simulated: true, alert });
   });
 
   // --- Module 9: SOS & Emergency ---
-  app.get('/api/sos', (_req, res) => {
+  app.get('/api/sos', (req, res) => {
+    const sim = req.car.sim;
+    const mine = emergencies.get(req.car.id);
     res.json({
       simulated: true,
-      sosState: simState.sosState,
-      emergencyContact: {
-        name: simState.user.emergencyContactName,
-        phone: simState.user.emergencyContactPhone,
+      sosState: {
+        ...sim.sosState,
+        latLng: mine?.latLng || null,
+        responders: (mine?.responders || []).map(({ name, at }) => ({ name, at })),
       },
-      emergencyServices: simState.emergencyServices,
+      emergencyContact: {
+        name: sim.user.emergencyContactName,
+        phone: sim.user.emergencyContactPhone,
+      },
+      emergencyServices: sim.emergencyServices,
     });
   });
 
-  app.post('/api/sos/trigger', (req, res) => {
+  // Pressing SOS again while it is active re-sends it from where the car is now
+  app.post('/api/sos/trigger', safe(async (req, res) => {
+    const car = req.car;
+    const sim = car.sim;
     const { reason = 'Driver pressed SOS panic button', ambulancePriority = true } = req.body || {};
-    const primary = getPrimaryVehicle();
+    const primary = getPrimaryVehicle(sim);
     if (primary) primary.speedKmh = 0;
 
-    simState.sosState = {
+    sim.sosState = {
       active: true,
-      triggeredAt: nowTimeStr(),
+      triggeredAt: sim.sosState?.active ? sim.sosState.triggeredAt : nowTimeStr(),
       message: reason,
       contactNotified: true,
       ambulancePriorityActive: Boolean(ambulancePriority),
     };
     if (ambulancePriority) {
-      simState.adminControls.ambulancePriorityMode = true;
+      sim.adminControls.ambulancePriorityMode = true;
     }
 
-    simState.v2vLog.unshift({
+    // The phone's own GPS fix when it sent one, else where the car is on its route
+    const gpsLatLng = validLatLng(req.body?.latLng);
+    const onRoad = gpsLatLng ? null : await locateHazard(sim, { atMyPosition: true });
+    const latLng = gpsLatLng || onRoad?.latLng || approxPosition(sim);
+    const previous = emergencies.get(car.id);
+    const emergency = {
+      id: previous?.id || `SOS-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      fromCarId: car.id,
+      from: driverLabel(sim),
+      phone: sim.user?.phone || null,
+      reason,
+      place: onRoad?.place || 'Live GPS position',
+      latLng,
+      triggeredAt: sim.sosState.triggeredAt,
+      responders: previous?.responders || [],
+    };
+    let reached = 0;
+    if (latLng) {
+      emergencies.set(car.id, emergency);
+      for (const other of cars.values()) {
+        if (other === car) continue;
+        const theirs = approxPosition(other.sim);
+        const away = theirs ? ` (${formatKmAway(haversineKm(theirs, latLng))})` : '';
+        other.sim.v2vLog.unshift({
+          id: `V2V-SOS-${emergency.id}-${Date.now()}-${other.id}`,
+          from: emergency.from,
+          to: 'All drivers nearby',
+          level: 'red',
+          message: `SOS — needs help${away}: ${reason}`,
+          timestamp: nowTimeStr(),
+        });
+        pushNotification(other.sim, 'red', 'SOS nearby', `${emergency.from} needs help${away}: ${reason}`);
+        reached++;
+      }
+    }
+
+    sim.v2vLog.unshift({
       id: `V2V-SOS-${Date.now()}`,
       from: `${primary?.id || 'IBOX-01'} EMERGENCY`,
       to: 'ALL CORRIDOR UNITS + 108 AMBULANCE',
       level: 'red',
-      message: 'SOS & Ambulance Priority Alert — Clear corridor immediately!',
+      message: `SOS & Ambulance Priority Alert — your location is on ${reached} other driver${reached === 1 ? "'s" : "s'"} map`,
       timestamp: nowTimeStr(),
     });
-    pushNotification('red', 'SOS', `SOS ACTIVE: ${reason}. Contact ${simState.user.emergencyContactName} notified.`);
+    pushNotification(sim, 'red', 'SOS', `SOS ACTIVE: ${reason}. Contact ${sim.user.emergencyContactName} notified.`);
 
-    res.json({ ok: true, simulated: true, sosState: simState.sosState });
-  });
+    res.json({ ok: true, simulated: true, sosState: sim.sosState, reached });
+  }));
 
-  app.post('/api/sos/resolve', (_req, res) => {
-    simState.sosState = {
+  app.post('/api/sos/resolve', (req, res) => {
+    const sim = req.car.sim;
+    sim.sosState = {
       active: false,
       triggeredAt: null,
       message: null,
       contactNotified: false,
       ambulancePriorityActive: false,
     };
-    simState.adminControls.ambulancePriorityMode = false;
-    pushNotification('green', 'SOS', 'SOS alert cleared and corridor signals restored.');
-    res.json({ ok: true, simulated: true, sosState: simState.sosState });
+    sim.adminControls.ambulancePriorityMode = false;
+    clearEmergency(req.car.id);
+    pushNotification(sim, 'green', 'SOS', 'SOS alert cleared and corridor signals restored.');
+    res.json({ ok: true, simulated: true, sosState: sim.sosState });
+  });
+
+  // Another driver's SOS: drive there now, and let them know help is coming
+  app.post('/api/sos/respond', safe(async (req, res) => {
+    const car = req.car;
+    const sim = car.sim;
+    const found = [...emergencies.values()].find((e) => e.id === req.body?.emergencyId);
+    if (!found || found.fromCarId === car.id) {
+      return res.status(404).json({ ok: false, message: 'That SOS has already been cleared.' });
+    }
+    const start = await currentPosition(sim, req.body?.fromLatLng);
+    if (!start) return res.status(409).json({ ok: false, message: 'Your position is unknown.' });
+    // Looked up again: it may have been cleared (or re-sent) while finding our position
+    const emergency = emergencies.get(found.fromCarId);
+    if (emergency?.id !== found.id) {
+      return res.status(404).json({ ok: false, message: 'That SOS has already been cleared.' });
+    }
+
+    const routeDef = buildRouteDefinition('My location', `SOS: ${emergency.from}`, {
+      from: { latLng: start },
+      to: { latLng: emergency.latLng },
+    });
+    dropResponder(car.id);
+    const plan = startRoute(car, routeDef, { startDrive: true });
+    const name = driverLabel(sim);
+    emergency.responders.push({ carId: car.id, name, at: nowTimeStr() });
+
+    const away = formatKmAway(haversineKm(start, emergency.latLng));
+    const sender = cars.get(emergency.fromCarId);
+    if (sender) pushNotification(sender.sim, 'green', 'SOS', `${name} is on the way to help (${away}).`);
+    pushNotification(sim, 'amber', 'SOS', `Heading to help ${emergency.from} (${away}).`);
+
+    res.json({ ok: true, simulated: true, activeRoute: routeDef, plan });
+  }));
+
+  /** Where the car is now: the phone's GPS fix when sent, else its spot on the route. */
+  async function currentPosition(sim, fromLatLng) {
+    return (
+      validLatLng(fromLatLng) || (await locateHazard(sim, { atMyPosition: true }))?.latLng || approxPosition(sim)
+    );
+  }
+
+  // Directions from where the car is now to a spot on the map (a chat message, a sighting)
+  app.post('/api/route/to', safe(async (req, res) => {
+    const car = req.car;
+    const to = validLatLng(req.body?.latLng);
+    if (!to) return res.status(400).json({ ok: false, message: 'Where to?' });
+    const start = await currentPosition(car.sim, req.body?.fromLatLng);
+    if (!start) return res.status(409).json({ ok: false, message: 'Your position is unknown.' });
+    const label = String(req.body?.label || 'Shared location').slice(0, 60);
+    const routeDef = buildRouteDefinition('My location', label, { from: { latLng: start }, to: { latLng: to } });
+    dropResponder(car.id);
+    const plan = startRoute(car, routeDef, { startDrive: false });
+    res.json({ ok: true, simulated: true, activeRoute: routeDef, plan });
+  }));
+
+  // --- Nearby chat: drivers share what they see on the road ---
+  // Each message is pinned where it was sent and reaches drivers within 30 km. Typing and
+  // photos only while stopped; road news goes stale, so messages expire.
+  const chat = []; // oldest first
+  const CHAT_RADIUS_KM = 30;
+  const CHAT_TTL_MS = { update: 3 * 60 * 60 * 1000, lookingfor: 24 * 60 * 60 * 1000, seen: 24 * 60 * 60 * 1000 };
+  const CHAT_MAX = 2000;
+  const CHAT_TEXT_MAX = 280;
+  const CHAT_IMAGE_MAX_BYTES = 350 * 1024;
+  const CHAT_GAP_MS = 4000; // between one driver's messages, against flooding
+  const CHAT_HIDE_AFTER_REPORTS = 3;
+  const chatBlocked = new Set(); // licence keys the admin blocked from posting
+
+  function liveChat() {
+    const now = Date.now();
+    for (let i = chat.length - 1; i >= 0; i--) {
+      if (now - chat[i].createdAtMs > CHAT_TTL_MS[chat[i].kind]) chat.splice(i, 1);
+    }
+    return chat;
+  }
+
+  function parseChatImage(dataUrl) {
+    const m = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl || ''));
+    if (!m) return null;
+    const data = Buffer.from(m[2], 'base64');
+    return data.length && data.length <= CHAT_IMAGE_MAX_BYTES ? { mime: m[1], data } : null;
+  }
+
+  function chatView(msg, car, me, nowMs) {
+    const parent = msg.replyTo && chat.find((m) => m.id === msg.replyTo);
+    return {
+      id: msg.id,
+      kind: msg.kind,
+      from: msg.from,
+      mine: msg.fromCarId === car.id,
+      text: msg.text,
+      hasImage: Boolean(msg.image),
+      latLng: msg.latLng,
+      distanceKm: me ? Number(haversineKm(me, msg.latLng).toFixed(1)) : null,
+      ageSec: Math.round((nowMs - msg.createdAtMs) / 1000),
+      replyTo: parent ? { id: parent.id, from: parent.from, text: parent.text, mine: parent.fromCarId === car.id } : null,
+      seenCount: msg.kind === 'lookingfor' ? chat.filter((m) => m.kind === 'seen' && m.replyTo === msg.id).length : 0,
+      seenByMe: msg.kind === 'lookingfor' && chat.some((m) => m.kind === 'seen' && m.replyTo === msg.id && m.fromCarId === car.id),
+      reportedByMe: msg.reports.has(car.id),
+    };
+  }
+
+  app.get('/api/chat', (req, res) => {
+    const car = req.car;
+    const nowMs = Date.now();
+    const me = validLatLng([req.query.lat, req.query.lng]) || approxPosition(car.sim);
+    const mineIds = new Set(chat.filter((m) => m.fromCarId === car.id).map((m) => m.id));
+    const visible = liveChat().filter(
+      (m) =>
+        !m.hidden &&
+        (m.fromCarId === car.id ||
+          (m.replyTo && mineIds.has(m.replyTo)) || // someone saw what you are looking for
+          (me && haversineKm(me, m.latLng) <= CHAT_RADIUS_KM))
+    );
+    res.json({
+      ok: true,
+      radiusKm: CHAT_RADIUS_KM,
+      messages: visible.slice(-100).map((m) => chatView(m, car, me, nowMs)),
+    });
+  });
+
+  app.get('/api/chat/:id/image', (req, res) => {
+    const msg = chat.find((m) => m.id === req.params.id);
+    // A hidden (reported) photo is still shown to the admin judging it
+    const adminExpires = adminTokens.get(String(req.query.admin || ''));
+    const isAdmin = Boolean(adminExpires && adminExpires > Date.now());
+    if (!msg?.image || (msg.hidden && !isAdmin)) return res.status(404).end();
+    res.set('Content-Type', msg.image.mime);
+    res.set('Cache-Control', 'private, max-age=86400');
+    res.send(msg.image.data);
+  });
+
+  app.post('/api/chat', safe(async (req, res) => {
+    const car = req.car;
+    const sim = car.sim;
+    const user = sim.user || {};
+    if (!user.authenticated || !user.verified) {
+      return res.status(401).json({ ok: false, message: 'Sign in to chat.' });
+    }
+    if (chatBlocked.has(licenceKey(user.licenceNo))) {
+      return res.status(403).json({ ok: false, message: 'You can’t post in the chat right now.' });
+    }
+    const body = req.body || {};
+    const kind = ['update', 'lookingfor', 'seen'].includes(body.kind) ? body.kind : 'update';
+    const parent = kind === 'seen' ? liveChat().find((m) => m.id === body.replyTo && m.kind === 'lookingfor' && !m.hidden) : null;
+    if (kind === 'seen' && !parent) {
+      return res.status(404).json({ ok: false, message: 'That post has ended.' });
+    }
+    // "I've seen this" is one tap, so it works while driving; typing and photos don't
+    const primary = getPrimaryVehicle(sim);
+    if (kind !== 'seen' && primary?.speedKmh > 0) {
+      return res.status(409).json({ ok: false, code: 'moving', message: 'Pull over to type. You can read and listen while driving.' });
+    }
+    const text = String(body.text || '').trim().slice(0, CHAT_TEXT_MAX);
+    const image = body.image ? parseChatImage(body.image) : null;
+    if (body.image && !image) {
+      return res.status(400).json({ ok: false, message: 'That photo is too large or not a JPEG/PNG.' });
+    }
+    if (kind !== 'seen' && !text && !image) {
+      return res.status(400).json({ ok: false, message: 'Write something or add a photo.' });
+    }
+    const nowMs = Date.now();
+    if (nowMs - (car.lastChatMs || 0) < CHAT_GAP_MS) {
+      return res.status(429).json({ ok: false, message: 'Wait a few seconds before the next message.' });
+    }
+    const latLng = await currentPosition(sim, body.latLng);
+    if (!latLng) return res.status(409).json({ ok: false, message: 'Your position is unknown.' });
+
+    car.lastChatMs = nowMs;
+    const msg = {
+      id: `CHAT-${nowMs}-${Math.floor(Math.random() * 10000)}`,
+      kind,
+      fromCarId: car.id,
+      from: driverLabel(sim),
+      licenceKey: licenceKey(user.licenceNo),
+      text: kind === 'seen' ? text || 'I’ve seen this here' : text,
+      image,
+      latLng,
+      replyTo: parent?.id || null,
+      createdAtMs: nowMs,
+      reports: new Set(),
+    };
+    chat.push(msg);
+    if (chat.length > CHAT_MAX) chat.splice(0, chat.length - CHAT_MAX);
+
+    if (parent) {
+      const poster = cars.get(parent.fromCarId);
+      if (poster) {
+        const theirs = approxPosition(poster.sim);
+        const away = theirs ? ` (${formatKmAway(haversineKm(theirs, latLng))})` : '';
+        pushNotification(poster.sim, 'green', 'Chat', `${msg.from} has seen what you’re looking for${away}.`);
+      }
+    }
+    res.json({ ok: true, message: chatView(msg, car, latLng, nowMs) });
+  }));
+
+  // Three reports from different drivers hide a message until the admin looks at it
+  app.post('/api/chat/:id/report', (req, res) => {
+    const msg = chat.find((m) => m.id === req.params.id);
+    if (!msg) return res.status(404).json({ ok: false, message: 'Message not found.' });
+    if (msg.fromCarId !== req.car.id) msg.reports.add(req.car.id);
+    if (msg.reports.size >= CHAT_HIDE_AFTER_REPORTS) msg.hidden = true;
+    res.json({ ok: true });
+  });
+
+  app.post('/api/chat/:id/delete', (req, res) => {
+    const i = chat.findIndex((m) => m.id === req.params.id && m.fromCarId === req.car.id);
+    if (i < 0) return res.status(404).json({ ok: false, message: 'Message not found.' });
+    chat.splice(i, 1);
+    res.json({ ok: true });
   });
 
   // --- Module 10: Parking & Fuel ---
-  app.get('/api/facilities', (_req, res) => {
-    res.json({ simulated: true, facilities: simState.facilities });
+  app.get('/api/facilities', (req, res) => {
+    const sim = req.car.sim;
+    res.json({ simulated: true, facilities: sim.facilities });
   });
 
   // --- Module 11: Payments & Toll ---
-  app.get('/api/payments', (_req, res) => {
-    const totalPending = simState.bills
+  app.get('/api/payments', (req, res) => {
+    const sim = req.car.sim;
+    const totalPending = sim.bills
       .filter((b) => b.status === 'pending')
       .reduce((acc, b) => acc + b.amountInr, 0);
-    res.json({ simulated: true, bills: simState.bills, totalPendingInr: totalPending });
+    res.json({ simulated: true, bills: sim.bills, totalPendingInr: totalPending });
   });
 
   app.post('/api/payments/pay', (req, res) => {
+    const sim = req.car.sim;
     const { billId } = req.body || {};
-    const bill = simState.bills.find((b) => b.id === billId);
+    const bill = sim.bills.find((b) => b.id === billId);
     if (!bill) return res.status(404).json({ ok: false, message: 'Bill not found' });
     bill.status = 'paid';
     bill.paidVia = 'Simulated QR UPI';
     bill.paidAt = nowTimeStr();
-    pushNotification('green', 'Payments', `Paid ₹${bill.amountInr} for ${bill.title} via QR.`);
-    res.json({ ok: true, simulated: true, bill, bills: simState.bills });
+    pushNotification(sim, 'green', 'Payments', `Paid ₹${bill.amountInr} for ${bill.title} via QR.`);
+    res.json({ ok: true, simulated: true, bill, bills: sim.bills });
   });
 
-  app.post('/api/payments/toll', (_req, res) => {
+  app.post('/api/payments/toll', (req, res) => {
+    const sim = req.car.sim;
     const bill = {
       id: `BILL-${Math.floor(100 + Math.random() * 899)}`,
       title: 'Manual Express Toll Deduction',
@@ -511,26 +1250,28 @@ export function createApp() {
       timestamp: nowTimeStr(),
       details: 'Exroute Smart Toll Plaza (Simulated Instant Pass)',
     };
-    simState.bills.unshift(bill);
-    pushNotification('green', 'Payments', `Toll ₹${bill.amountInr} deducted.`);
-    res.json({ ok: true, simulated: true, bill, bills: simState.bills });
+    sim.bills.unshift(bill);
+    pushNotification(sim, 'green', 'Payments', `Toll ₹${bill.amountInr} deducted.`);
+    res.json({ ok: true, simulated: true, bill, bills: sim.bills });
   });
 
   // --- Module 12: Loading & Transport ---
-  app.get('/api/loading', (_req, res) => {
-    const primary = getPrimaryVehicle();
+  app.get('/api/loading', (req, res) => {
+    const sim = req.car.sim;
+    const primary = getPrimaryVehicle(sim);
     const typeMeta = VEHICLE_TYPES[primary?.vehicleType || 'car'];
     res.json({
       simulated: true,
       vehicleType: typeMeta,
       loadPct: primary?.loadPct ?? 0,
-      bills: simState.bills.filter((b) => b.category === 'transport' || b.category === 'penalty'),
+      bills: sim.bills.filter((b) => b.category === 'transport' || b.category === 'penalty'),
     });
   });
 
   app.post('/api/loading/bill', (req, res) => {
+    const sim = req.car.sim;
     const { cargoName = 'Commercial Freight', weightKg = 4500, distanceKm = 18 } = req.body || {};
-    const primary = getPrimaryVehicle();
+    const primary = getPrimaryVehicle(sim);
     const typeMeta = VEHICLE_TYPES[primary?.vehicleType || 'truck'];
     const loadPct = Math.round((Number(weightKg) / typeMeta.maxLoadKg) * 100);
     if (primary) primary.loadPct = clamp(loadPct, 0, 150);
@@ -554,8 +1295,8 @@ export function createApp() {
       loadPct,
     };
 
-    simState.bills.unshift(bill);
-    pushNotification(
+    sim.bills.unshift(bill);
+    pushNotification(sim, 
       overloaded ? 'red' : 'green',
       'Loading',
       overloaded
@@ -566,48 +1307,208 @@ export function createApp() {
     res.json({ ok: true, simulated: true, bill, overloaded, loadPct });
   });
 
-  // --- Module 13: Admin Dashboard ---
-  app.get('/api/admin', (_req, res) => {
+  // --- Admin console (/admin): every car on the app, and the system switches ---
+  // Signed in with ADMIN_PASSWORD; drivers never see any of this.
+  const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'vegatha-admin';
+  if (!process.env.ADMIN_PASSWORD && process.env.DRIVERS_FILE !== 'off') {
+    console.warn('ADMIN_PASSWORD is not set; the admin console uses the default password "vegatha-admin".');
+  }
+  const ADMIN_SESSION_MS = 12 * 60 * 60 * 1000;
+  const adminTokens = new Map(); // token -> expiry time
+
+  function safeEqual(a, b) {
+    const x = Buffer.from(String(a));
+    const y = Buffer.from(String(b));
+    return x.length === y.length && crypto.timingSafeEqual(x, y);
+  }
+
+  app.post('/api/admin/login', (req, res) => {
+    if (!safeEqual(req.body?.password || '', ADMIN_PASSWORD)) {
+      return res.status(401).json({ ok: false, message: 'Wrong admin password.' });
+    }
+    const token = crypto.randomBytes(24).toString('hex');
+    adminTokens.set(token, Date.now() + ADMIN_SESSION_MS);
+    res.json({ ok: true, token });
+  });
+
+  // Everything else under /api/admin needs a signed-in admin
+  app.use('/api/admin', (req, res, next) => {
+    const token = req.get('X-Vegatha-Admin') || '';
+    const expires = adminTokens.get(token);
+    if (!expires || expires < Date.now()) {
+      adminTokens.delete(token);
+      return res.status(401).json({ ok: false, message: 'Admin sign-in needed.' });
+    }
+    req.adminToken = token;
+    next();
+  });
+
+  app.post('/api/admin/logout', (req, res) => {
+    adminTokens.delete(req.adminToken);
+    res.json({ ok: true });
+  });
+
+  function resetCar(car) {
+    car.sim = createInitialSimulationState();
+    Object.assign(car.sim.adminControls, fleetControls);
+    upgradeToRoadDistance(car.sim);
+    clearEmergency(car.id, 'SOS ended');
+    rememberSession(car); // a reset signs the driver out
+  }
+
+  function adminCarView(car, nowMs) {
+    const sim = car.sim;
+    const primary = getPrimaryVehicle(sim);
+    const route = sim.activeRoute || createDefaultActiveRoute();
+    const user = sim.user || {};
+    return {
+      carId: car.id,
+      online: nowMs - car.lastSeenMs < CAR_ONLINE_MS,
+      lastSeenSec: Math.round((nowMs - car.lastSeenMs) / 1000),
+      driver: {
+        name: user.name,
+        licenceNo: user.licenceNo,
+        phone: user.phone,
+        photo: user.photo,
+        signedIn: Boolean(user.authenticated && user.verified),
+      },
+      vehicle: primary ? enrichVehicle(primary, nowMs, sim.adminControls, route) : null,
+      latLng: approxPosition(sim),
+      route: { from: route.from, to: route.to, travelMode: route.travelMode || 'car', totalLengthM: route.totalLengthM },
+      simPace: sim.simPace,
+      sosState: sim.sosState,
+      hazardAlerts: (sim.hazardAlerts || []).filter((a) => a.status === 'new').length,
+      notifications: sim.notifications.slice(0, 15),
+    };
+  }
+
+  app.get('/api/admin/fleet', (_req, res) => {
     const nowMs = Date.now();
-    const activeRoute = simState.activeRoute || createDefaultActiveRoute();
-    const vehicles = simState.fleet.map((v) =>
-      enrichVehicle(v, nowMs, simState.adminControls, activeRoute)
-    );
-    const signals = (activeRoute.junctions || JUNCTIONS).map((j) =>
-      getSignalState(j, nowMs, simState.adminControls.ambulancePriorityMode)
-    );
+    const list = [...cars.values()]
+      .filter((c) => c.id !== 'default') // the smoke-test / curl car
+      .map((c) => adminCarView(c, nowMs))
+      .sort((a, b) => Number(b.sosState?.active) - Number(a.sosState?.active) || a.lastSeenSec - b.lastSeenSec);
     res.json({
-      simulated: true,
+      ok: true,
       serverTimeMs: nowMs,
-      activeRoute,
-      controls: simState.adminControls,
-      vehicles,
-      signals,
-      sosState: simState.sosState,
-      notifications: simState.notifications,
-      bills: simState.bills,
+      cars: list,
+      controls: { ...INITIAL_ADMIN_CONTROLS, ...fleetControls },
+      emergencies: [...emergencies.values()].map(({ fromCarId, from, reason, latLng, triggeredAt, responders }) => ({
+        carId: fromCarId,
+        from,
+        reason,
+        latLng,
+        triggeredAt,
+        responders: responders.map((r) => r.name),
+      })),
+      hazards: activeHazards().map(({ id, from, message, place, latLng }) => ({ id, from, message, place, latLng })),
     });
   });
 
-  app.patch('/api/admin/toggle', (req, res) => {
+  // A system switch for every car at once
+  app.patch('/api/admin/controls', (req, res) => {
     const { key, value } = req.body || {};
-    if (!key || !(key in simState.adminControls)) {
+    if (!key || !(key in INITIAL_ADMIN_CONTROLS)) {
       return res.status(400).json({ ok: false, message: 'Unknown admin control key' });
     }
-    const nextVal = value !== undefined ? Boolean(value) : !simState.adminControls[key];
-    simState.adminControls[key] = nextVal;
-    pushNotification(
-      nextVal ? 'green' : 'amber',
-      'Admin',
-      `Function '${key}' switched ${nextVal ? 'ON' : 'OFF'}.`
-    );
-    res.json({ ok: true, simulated: true, controls: simState.adminControls });
+    const current = { ...INITIAL_ADMIN_CONTROLS, ...fleetControls }[key];
+    const nextVal = value !== undefined ? Boolean(value) : !current;
+    fleetControls[key] = nextVal;
+    for (const car of cars.values()) {
+      car.sim.adminControls[key] = nextVal;
+      pushNotification(car.sim, nextVal ? 'green' : 'amber', 'Admin', `'${key}' switched ${nextVal ? 'ON' : 'OFF'}.`);
+    }
+    res.json({ ok: true, controls: { ...INITIAL_ADMIN_CONTROLS, ...fleetControls } });
+  });
+
+  function adminCar(req, res) {
+    const car = cars.get(req.params.carId);
+    if (!car) res.status(404).json({ ok: false, message: 'That car is no longer on the app.' });
+    return car;
+  }
+
+  // The sensor simulator: speed, tyres, fuel, seat belt and so on show up live on the driver's phone
+  app.patch('/api/admin/cars/:carId/telemetry', (req, res) => {
+    const car = adminCar(req, res);
+    if (!car) return;
+    const vehicle = applyTelemetry(car.sim, req.body || {});
+    if (!vehicle) return res.status(404).json({ ok: false, message: 'Primary vehicle missing' });
+    res.json({ ok: true, vehicle });
+  });
+
+  app.post('/api/admin/cars/:carId/sos/resolve', (req, res) => {
+    const car = adminCar(req, res);
+    if (!car) return;
+    const sim = car.sim;
+    sim.sosState = { active: false, triggeredAt: null, message: null, contactNotified: false, ambulancePriorityActive: false };
+    sim.adminControls.ambulancePriorityMode = Boolean(fleetControls.ambulancePriorityMode);
+    clearEmergency(car.id);
+    pushNotification(sim, 'green', 'SOS', 'Your SOS was closed by the control room.');
+    res.json({ ok: true });
+  });
+
+  app.get('/api/admin/chat', (_req, res) => {
+    const nowMs = Date.now();
+    res.json({
+      ok: true,
+      messages: liveChat()
+        .slice(-300)
+        .reverse()
+        .map((m) => ({
+          id: m.id,
+          kind: m.kind,
+          from: m.from,
+          licenceKey: m.licenceKey,
+          text: m.text,
+          hasImage: Boolean(m.image),
+          latLng: m.latLng,
+          ageSec: Math.round((nowMs - m.createdAtMs) / 1000),
+          reports: m.reports.size,
+          hidden: Boolean(m.hidden),
+          blocked: chatBlocked.has(m.licenceKey),
+        })),
+      blocked: [...chatBlocked],
+    });
+  });
+
+  app.post('/api/admin/chat/:id/delete', (req, res) => {
+    const i = chat.findIndex((m) => m.id === req.params.id);
+    if (i < 0) return res.status(404).json({ ok: false, message: 'Message not found.' });
+    chat.splice(i, 1);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/chat/:id/restore', (req, res) => {
+    const msg = chat.find((m) => m.id === req.params.id);
+    if (!msg) return res.status(404).json({ ok: false, message: 'Message not found.' });
+    msg.hidden = false;
+    msg.reports.clear();
+    res.json({ ok: true });
+  });
+
+  // Blocking stops a driver posting; their messages so far go too
+  app.post('/api/admin/chat/block', (req, res) => {
+    const key = licenceKey(req.body?.licenceKey || '');
+    if (!key) return res.status(400).json({ ok: false, message: 'Which driver?' });
+    if (req.body?.blocked === false) {
+      chatBlocked.delete(key);
+    } else {
+      chatBlocked.add(key);
+      for (let i = chat.length - 1; i >= 0; i--) if (chat[i].licenceKey === key) chat.splice(i, 1);
+    }
+    res.json({ ok: true, blocked: [...chatBlocked] });
+  });
+
+  app.post('/api/admin/cars/:carId/reset', (req, res) => {
+    const car = adminCar(req, res);
+    if (!car) return;
+    resetCar(car);
+    res.json({ ok: true });
   });
 
   // --- Demo Reset ---
-  app.post('/api/demo/reset', (_req, res) => {
-    simState = createInitialSimulationState();
-    upgradeToRoadDistance();
+  app.post('/api/demo/reset', (req, res) => {
+    resetCar(req.car);
     res.json({ ok: true, simulated: true, message: 'Simulation state reset to demo baseline.' });
   });
 
@@ -634,4 +1535,16 @@ if (isDirectRun) {
   app.listen(PORT, () => {
     console.log(`Exroute Vegatha iBox Simulation API running at http://localhost:${PORT}`);
   });
+
+  // Look up the main routes' real signals in the background, so drivers on them never wait.
+  // Saved routes are quick; PRELOAD_ROUTES=off skips it.
+  if (process.env.PRELOAD_ROUTES !== 'off' && process.env.ROAD_DISTANCE !== 'off') {
+    preloadMainRoutes({
+      log: (r) =>
+        console.log(
+          `Signals preload: ${r.route} — ${r.signals == null ? 'not available yet' : `${r.signals} signals`}` +
+            `${r.missingStretches ? ` (${r.missingStretches} stretch(es) to retry)` : ''}`
+        ),
+    }).catch((err) => console.warn('Signals preload stopped:', err.message));
+  }
 }

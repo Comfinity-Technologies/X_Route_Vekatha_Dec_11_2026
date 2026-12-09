@@ -9,6 +9,8 @@ export const VEHICLE_TYPES = {
   car: { id: 'car', label: 'Passenger Car', speedLimitKmh: 60, maxLoadKg: 500 },
   truck: { id: 'truck', label: 'Freight Truck', speedLimitKmh: 50, maxLoadKg: 8000 },
   bus: { id: 'bus', label: 'City Bus', speedLimitKmh: 40, maxLoadKg: 5500 },
+  // Two-wheelers: helmet instead of seat belt, and no doors to check
+  bike: { id: 'bike', label: 'Motorcycle / Scooter', speedLimitKmh: 50, maxLoadKg: 150, twoWheeler: true },
 };
 
 export const LOCKED_LOCATIONS = {
@@ -111,8 +113,9 @@ export const INITIAL_FLEET = [
     vehicleType: 'car',
     driverName: 'Aarav Rao',
     isPrimary: true,
-    progress: 0.14,
-    speedKmh: 38,
+    // Parked at the start: no trip until the driver plans one and taps Start
+    progress: 0,
+    speedKmh: 0,
     seatBelt: true,
     doorOpen: false,
     tyrePsi: 32,
@@ -120,10 +123,10 @@ export const INITIAL_FLEET = [
     slopeDeg: 4,
     loadPct: 45,
     locked: false,
-    liveLocation: true,
+    liveLocation: false,
     activeLoc: 'LOC-1',
     direction: 1,
-    v2vStatus: 'Cruising normally',
+    v2vStatus: 'Parked',
   },
   {
     id: 'IBOX-02',

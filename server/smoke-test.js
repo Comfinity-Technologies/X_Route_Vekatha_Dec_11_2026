@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict';
-import { applyRoadDistance, buildRouteDefinition } from '../shared/simulation.js';
+import {
+  applyRealSignals,
+  applyRoadDistance,
+  buildRouteDefinition,
+  createDefaultActiveRoute,
+  isKnownPlace,
+  modeTripSec,
+} from '../shared/simulation.js';
 import { createApp } from './index.js';
 
 // Keep the smoke test offline and deterministic: no OSRM road-distance lookups
 process.env.ROAD_DISTANCE = 'off';
+process.env.LOOKUP_CACHE_FILE = 'off';
 process.env.DRIVERS_FILE = 'off'; // don't touch the real driver accounts file
 
 // Real-road rescaling keeps every progress fraction and renames KM-marked signals
@@ -13,8 +21,78 @@ process.env.DRIVERS_FILE = 'off'; // don't touch the real driver accounts file
   assert.equal(applyRoadDistance(route, 56000), true);
   assert.equal(route.totalLengthM, 56000);
   route.junctions.forEach((j, i) => assert.ok(Math.abs(j.distanceM / 56000 - before[i]) < 0.001));
-  assert.ok(route.junctions.some((j) => j.name.includes(`KM ${Math.round(route.junctions[1].distanceM / 1000)}`)));
+  const kmSignal = route.junctions.find((j) => /KM \d/.test(j.name));
+  assert.ok(kmSignal.name.includes(`KM ${Math.round(kmSignal.distanceM / 1000)}`));
   assert.equal(applyRoadDistance(route, 99000), false); // applied only once
+}
+
+// OpenStreetMap signals replace the estimated ones, in order, with assigned timings
+{
+  const route = buildRouteDefinition('Palakkad', 'Coimbatore');
+  const found = [
+    { osmId: 345267841, fraction: 0.04, latLng: [10.773, 76.658], name: 'GB Road', roadClass: 'primary' },
+    { osmId: 5557349037, fraction: 0.5, latLng: [10.772, 76.679], name: null, roadClass: null },
+    { osmId: 1, fraction: 0.999, latLng: [11.01, 76.95], name: 'At the end', roadClass: 'trunk' },
+  ];
+  assert.equal(applyRealSignals(route, found), false); // needs the real road distance first
+  applyRoadDistance(route, 56000);
+  assert.equal(applyRealSignals(route, found), true);
+  assert.deepEqual(route.junctions.map((j) => j.id), ['S1', 'S2']); // end-of-route signal dropped
+  assert.equal(route.junctions[0].name, 'GB Road Signal');
+  assert.equal(route.junctions[0].greenSec, 40);
+  assert.equal(route.junctions[1].name, 'KM 28.0 Signal');
+  assert.equal(route.junctions[1].distanceM, 28000);
+  assert.deepEqual(route.junctions[1].latLng, [10.772, 76.679]);
+  assert.equal(applyRealSignals(route, found), false); // applied only once
+
+  const bare = buildRouteDefinition('Palakkad', 'Coimbatore');
+  applyRoadDistance(bare, 56000);
+  const estimated = bare.junctions.length;
+  assert.equal(applyRealSignals(bare, []), false); // none mapped: keep the estimated signals
+  assert.equal(bare.junctions.length, estimated);
+
+  // A long road whose lookup failed for one stretch: real signals where found, estimates there
+  const long = buildRouteDefinition('Chennai', 'Kanyakumari', {
+    from: { latLng: [13.08, 80.27] },
+    to: { latLng: [8.08, 77.54] },
+  });
+  assert.ok(long.junctions.length >= 20); // estimates scale with the road, not a fixed 5
+  applyRoadDistance(long, 695000);
+  const partial = [{ osmId: 7, fraction: 0.3, latLng: [11, 79], name: 'Trichy Bypass', roadClass: 'trunk' }];
+  partial.gaps = [[0.5, 0.7]];
+  const estimatedInGap = long.junctions.filter((j) => j.progress >= 0.5 && j.progress <= 0.7).length;
+  assert.equal(applyRealSignals(long, partial), true);
+  assert.equal(long.signalSource, 'mixed');
+  assert.equal(long.junctions.length, 1 + estimatedInGap);
+  assert.deepEqual(long.junctions.map((j) => j.id), long.junctions.map((_, i) => `S${i + 1}`));
+
+  const demo = createDefaultActiveRoute();
+  demo.distanceSource = 'road';
+  assert.equal(applyRealSignals(demo, found), true); // the LOC-1 → LOC-2 corridor too
+}
+
+// Any place works: unknown names are geocoded, and looked-up coordinates win over city centres
+{
+  assert.equal(isKnownPlace('Coimbatore'), true);
+  assert.equal(isKnownPlace('bangalore'), true);
+  assert.equal(isKnownPlace('LOC-1 (Exroute Hub)'), true);
+  assert.equal(isKnownPlace('Ukkadam, Coimbatore'), false);
+  assert.equal(isKnownPlace('Koramangala'), false);
+
+  const route = buildRouteDefinition('Ukkadam, Coimbatore', 'Chennai', {
+    from: { latLng: [10.9881, 76.9614] },
+  });
+  assert.ok(route.id.startsWith('custom-')); // not the Coimbatore → Chennai preset
+  assert.deepEqual(route.waypoints[0].latLng, [10.9881, 76.9614]);
+  assert.equal(route.from, 'Ukkadam, Coimbatore');
+
+  // Two looked-up places 3 km apart stay where they are
+  const city = buildRouteDefinition('Koramangala', 'Indiranagar', {
+    from: { latLng: [12.9352, 77.6245] },
+    to: { latLng: [12.9719, 77.6412] },
+  });
+  assert.deepEqual(city.waypoints[0].latLng, [12.9352, 77.6245]);
+  assert.deepEqual(city.waypoints[city.waypoints.length - 1].latLng, [12.9719, 77.6412]);
 }
 
 const app = createApp();
@@ -72,17 +150,29 @@ const server = app.listen(0, async () => {
 
     await fetch(`${base}/api/sos/resolve`, { method: 'POST' });
 
-    // 6. Admin toggle
-    const adminRes = await fetch(`${base}/api/admin`).then((r) => r.json());
-    assert.equal(adminRes.vehicles.length, 4);
+    // 6. Admin console: password first, then it sees every car and sets switches for all
+    assert.equal((await fetch(`${base}/api/admin/fleet`)).status, 401);
+    const wrong = await fetch(`${base}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'guess' }),
+    });
+    assert.equal(wrong.status, 401);
+    const { token } = await fetch(`${base}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'vegatha-admin' }),
+    }).then((r) => r.json());
+    const admin = (url, body, method = body ? 'POST' : 'GET') =>
+      fetch(`${base}${url}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', 'X-Vegatha-Admin': token },
+        body: body ? JSON.stringify(body) : undefined,
+      }).then(async (r) => ({ status: r.status, ...(await r.json()) }));
+    assert.equal((await admin('/api/admin/fleet')).ok, true);
 
     // 6b. V2V ping is refused (409) while the mesh is muted, accepted once unmuted
-    const toggleV2V = (value) =>
-      fetch(`${base}/api/admin/toggle`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ key: 'v2vBroadcast', value }),
-      });
+    const toggleV2V = (value) => admin('/api/admin/controls', { key: 'v2vBroadcast', value }, 'PATCH');
     const pingV2V = () =>
       fetch(`${base}/api/v2v/ping`, {
         method: 'POST',
@@ -149,11 +239,28 @@ const server = app.listen(0, async () => {
       vehiclePlate: 'TN-38-AB-4120',
       password: 'secret12',
       confirmPassword: 'secret12',
+      emergencyContactName: 'Anita Villa',
+      emergencyContactPhone: '91234 56789',
     };
+    // The emergency contact is required (SOS calls them)
+    const noContact = { ...driver, emergencyContactName: '', emergencyContactPhone: '' };
+    assert.equal((await post('/api/auth/register', noContact)).status, 400);
+    const sameNumber = { ...driver, emergencyContactPhone: driver.phone };
+    assert.equal((await post('/api/auth/register', sameNumber)).status, 400);
+    assert.equal((await post('/api/auth/register', { ...driver, photo: 'javascript:alert(1)' })).status, 400);
+
     const registerRes = await post('/api/auth/register', driver).then((r) => r.json());
     assert.equal(registerRes.ok, true);
     assert.equal(registerRes.user.name, 'Sudheesh Villa');
     assert.equal('passwordHash' in registerRes.user, false);
+    assert.equal(registerRes.user.emergencyContactPhone, '+91 91234 56789');
+
+    // Profile photo: a small image data URL is kept on the account; anything else is refused
+    const tinyPng =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    const photoRes = await post('/api/auth/photo', { photo: tinyPng }).then((r) => r.json());
+    assert.equal(photoRes.user.photo, tinyPng);
+    assert.equal((await post('/api/auth/photo', { photo: 'data:text/html;base64,PGI+' })).status, 400);
 
     // One account per licence
     assert.equal((await post('/api/auth/register', { ...driver, name: 'Someone Else' })).status, 409);
@@ -194,6 +301,170 @@ const server = app.listen(0, async () => {
     );
     assert.equal(logoutRes.user.authenticated, false);
     assert.equal(logoutRes.user.verified, false);
+
+    // 9. V2V between laptops: each car keeps its own route; a hazard reaches only the cars
+    // whose road passes the spot ahead of them — now or when they plan that road later
+    const asCar = (car) => (url, body) =>
+      fetch(`${base}${url}`, {
+        method: body ? 'POST' : 'GET',
+        headers: { 'Content-Type': 'application/json', 'X-Vegatha-Car': car },
+        body: body ? JSON.stringify(body) : undefined,
+      }).then(async (r) => ({ status: r.status, ...(await r.json()) }));
+    const carA = asCar('smoke-car-a');
+    const carB = asCar('smoke-car-b');
+    const carC = asCar('smoke-car-c');
+    const carD = asCar('smoke-car-d');
+
+    await carA('/api/route/plan', { from: 'Palakkad', to: 'Coimbatore' });
+    await carB('/api/route/plan', { from: 'Palakkad', to: 'Coimbatore' });
+    await carC('/api/route/plan', { from: 'Madurai', to: 'Trichy' });
+    assert.equal((await carC('/api/corridor')).activeRoute.from, 'Madurai'); // own route, not A's
+
+    // Halfway along the Palakkad → Coimbatore road (the waypoint line, offline)
+    const hazardSpot = [10.90175, 76.8053];
+    const sent = await carA('/api/v2v/ping', {
+      message: 'Highway blocked due to accident, take alternate route',
+      place: 'Walayar',
+      latLng: hazardSpot,
+    });
+    assert.equal(sent.ok, true);
+    assert.equal(sent.delivered, 1); // car B only
+
+    const bV2v = await carB('/api/v2v');
+    assert.equal(bV2v.hazardAlerts.length, 1);
+    assert.equal(bV2v.hazardAlerts[0].place, 'Walayar');
+    assert.equal(bV2v.hazardAlerts[0].status, 'new');
+    assert.ok(bV2v.hazardAlerts[0].aheadM > 0);
+    assert.ok(bV2v.carsOnline >= 3);
+    assert.equal((await carC('/api/v2v')).hazardAlerts.length, 0); // different road
+    assert.equal((await carA('/api/v2v')).hazardAlerts.length, 0); // not echoed to the sender
+
+    await carD('/api/route/plan', { from: 'Palakkad', to: 'Coimbatore' });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal((await carD('/api/v2v')).hazardAlerts.length, 1); // planned into it later
+
+    // Finding a detour needs the online road router
+    assert.equal((await carB('/api/route/avoid', { hazardId: bV2v.hazardAlerts[0].hazardId })).status, 409);
+    const dismissed = await carB('/api/v2v/hazard/dismiss', { hazardId: bV2v.hazardAlerts[0].hazardId });
+    assert.equal(dismissed.alert.status, 'dismissed');
+
+    // A message without a place goes to every other car
+    const chat = await carC('/api/v2v/ping', { message: 'Fog near Dindigul, drive slow' });
+    assert.ok(chat.delivered >= 3);
+    assert.ok((await carB('/api/v2v')).messages.some((m) => m.message === 'Fog near Dindigul, drive slow'));
+
+    // An unknown place is refused rather than guessed
+    assert.equal((await carA('/api/v2v/ping', { message: 'Blocked', place: 'Nowhereville' })).status, 400);
+
+    // 10. An SOS shows on every other car's map; another driver can head there to help
+    assert.equal((await carB('/api/v2v')).emergencies.length, 0);
+    const sos = await carA('/api/sos/trigger', { reason: 'Car breakdown, need help', latLng: hazardSpot });
+    assert.ok(sos.reached >= 3);
+    const seenByC = (await carC('/api/v2v')).emergencies;
+    assert.equal(seenByC.length, 1); // every car, not only the ones on the same road
+    assert.equal(seenByC[0].reason, 'Car breakdown, need help');
+    assert.deepEqual(seenByC[0].latLng, hazardSpot);
+    assert.ok(seenByC[0].distanceKm > 0);
+    assert.equal((await carA('/api/v2v')).emergencies.length, 0); // not shown to the sender
+
+    const going = await carB('/api/sos/respond', { emergencyId: seenByC[0].id });
+    assert.equal(going.ok, true);
+    assert.deepEqual(going.activeRoute.waypoints.at(-1).latLng, hazardSpot); // routed to the car in need
+    assert.equal((await carB('/api/v2v')).emergencies[0].responding, true);
+    const aSos = await carA('/api/sos');
+    assert.equal(aSos.sosState.responders.length, 1);
+    assert.equal((await carA('/api/sos/respond', { emergencyId: seenByC[0].id })).status, 404); // not your own
+
+    await carA('/api/sos/resolve', {});
+    assert.equal((await carC('/api/v2v')).emergencies.length, 0);
+    assert.equal((await carB('/api/sos/respond', { emergencyId: seenByC[0].id })).status, 404);
+
+    // 11. Car or Bike: the chosen mode sets the vehicle, its cruise speed and the plan
+    const bikeTrip = await carC('/api/route/plan', { from: 'Madurai', to: 'Trichy', cruiseSpeedKmh: 55, travelMode: 'bike' });
+    assert.equal(bikeTrip.activeRoute.travelMode, 'bike');
+    assert.equal(bikeTrip.plan.plannedCruiseKmh, 45); // capped below the bike speed limit
+    assert.equal((await carC('/api/vehicles')).vehicles.find((v) => v.isPrimary).vehicleType, 'bike');
+    const carTrip = await carC('/api/route/plan', { from: 'Madurai', to: 'Trichy', cruiseSpeedKmh: 55, travelMode: 'car' });
+    assert.equal(carTrip.plan.plannedCruiseKmh, 55);
+    assert.equal((await carC('/api/vehicles')).vehicles.find((v) => v.isPrimary).vehicleType, 'car');
+    // In heavy traffic a bike filters through, so it can beat the faster-cruising car
+    const jammed = { totalLengthM: 10000, waypoints: [{ distanceM: 0, traffic: 'heavy' }, { distanceM: 10000 }] };
+    assert.ok(modeTripSec(jammed, 'bike', 55) < modeTripSec(jammed, 'car', 55));
+
+    // 12. The admin sees each driver's car and can drive its sensors and close its SOS
+    const fleet = await admin('/api/admin/fleet');
+    const seenA = fleet.cars.find((c) => c.carId === 'smoke-car-a');
+    assert.ok(seenA && seenA.online);
+    assert.ok(!fleet.cars.some((c) => c.carId === 'default')); // the test car isn't a driver
+    const sensed = await admin('/api/admin/cars/smoke-car-a/telemetry', { tyrePsi: 18 }, 'PATCH');
+    assert.equal(sensed.vehicle.tyrePsi, 18);
+    assert.equal((await carA('/api/vehicles')).vehicles.find((v) => v.isPrimary).tyrePsi, 18);
+    assert.equal((await carA('/api/vehicles')).controls.v2vBroadcast, true);
+    await carA('/api/sos/trigger', { reason: 'Flat tyre' });
+    assert.equal((await admin('/api/admin/fleet')).emergencies.length, 1);
+    await admin('/api/admin/cars/smoke-car-a/sos/resolve', {});
+    assert.equal((await carA('/api/sos')).sosState.active, false);
+    assert.equal((await admin('/api/admin/cars/nobody/reset', {})).status, 404);
+
+    // 13. Nearby chat: signed-in drivers only, typing only while stopped, 30 km reach
+    const signIn = async (asCarFn, licenceNo, password) => {
+      await asCarFn('/api/auth/login', { licenceNo, password });
+      await asCarFn('/api/auth/verify', { method: 'otp', code: '1234' });
+    };
+    assert.equal((await carB('/api/chat', { text: 'Hello' })).status, 401); // not signed in
+    await signIn(carB, 'KA01-2021-0098412', 'demo1234');
+    await signIn(carD, 'TN38-2022-0041205', 'secret12');
+    const patchSpeed = (car, speedKmh) =>
+      fetch(`${base}/api/vehicle/telemetry`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Vegatha-Car': car },
+        body: JSON.stringify({ speedKmh }),
+      });
+    await patchSpeed('smoke-car-b', 40);
+    const moving = await carB('/api/chat', { text: 'Market road flooded', latLng: hazardSpot });
+    assert.equal(moving.status, 409);
+    assert.equal(moving.code, 'moving');
+    await patchSpeed('smoke-car-b', 0);
+    const tinyJpeg = `data:image/jpeg;base64,${Buffer.from('fake-jpeg-bytes').toString('base64')}`;
+    const posted = await carB('/api/chat', {
+      kind: 'lookingfor',
+      text: 'Lost a black backpack near the bus stand',
+      image: tinyJpeg,
+      latLng: hazardSpot,
+    });
+    assert.equal(posted.ok, true);
+    assert.equal((await carB('/api/chat', { text: 'Again', latLng: hazardSpot })).status, 429); // too soon
+
+    const nearChat = (car, latLng) =>
+      fetch(`${base}/api/chat?lat=${latLng[0]}&lng=${latLng[1]}`, { headers: { 'X-Vegatha-Car': car } }).then((r) => r.json());
+    const near = await nearChat('smoke-car-d', [10.95, 76.85]); // ~7 km away
+    assert.equal(near.messages.length, 1);
+    assert.equal(near.messages[0].hasImage, true);
+    assert.equal((await nearChat('smoke-car-d', [13.08, 80.27])).messages.length, 0); // Chennai: too far
+    const img = await fetch(`${base}/api/chat/${posted.message.id}/image`);
+    assert.equal(img.headers.get('content-type'), 'image/jpeg');
+
+    // "I've seen this" is one tap, so it works while moving, and reaches the poster wherever they are
+    await patchSpeed('smoke-car-d', 30);
+    const seen = await carD('/api/chat', { kind: 'seen', replyTo: posted.message.id, latLng: [10.95, 76.85] });
+    assert.equal(seen.ok, true);
+    const bView = (await nearChat('smoke-car-b', [13.08, 80.27])).messages;
+    assert.ok(bView.some((m) => m.kind === 'seen' && m.replyTo?.mine));
+
+    // Reports hide a message after three drivers; the admin can delete and block
+    await carA('/api/chat/' + posted.message.id + '/report', {});
+    const modView = await admin('/api/admin/chat');
+    assert.equal(modView.messages.find((m) => m.id === posted.message.id).reports, 1);
+    await admin('/api/admin/chat/block', { licenceKey: 'KA0120210098412' });
+    assert.equal((await nearChat('smoke-car-d', [10.95, 76.85])).messages.some((m) => m.id === posted.message.id), false);
+    await patchSpeed('smoke-car-b', 0);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal((await carB('/api/chat', { text: 'Hi again', latLng: hazardSpot })).status, 403);
+
+    // Directions to a spot someone shared
+    const toSpot = await carD('/api/route/to', { latLng: hazardSpot, label: 'Sighting' });
+    assert.equal(toSpot.ok, true);
+    assert.deepEqual(toSpot.activeRoute.waypoints.at(-1).latLng, hazardSpot);
 
     console.log('ALL SERVER SMOKE TESTS PASSED');
   } finally {

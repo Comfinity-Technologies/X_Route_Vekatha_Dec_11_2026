@@ -9,7 +9,8 @@
     "dev:client": "npm --prefix client run dev",
     "build:client": "npm --prefix client run build",
     "start": "node server/index.js",
-    "smoke": "node server/smoke-test.js"
+    "smoke": "node server/smoke-test.js",
+    "preload-signals": "node server/preload-signals.js"
   },
   "workspaces": [
     "server",

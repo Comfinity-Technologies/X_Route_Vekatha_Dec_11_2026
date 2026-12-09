@@ -65,7 +65,7 @@ export default function FacilitiesAndCommercePanel({
         <div className="card-header">
           <h2 className="card-title">
             <ParkingSquare size={18} />
-            Parking, Fuel, EV &amp; CNG Stations
+            Parking &amp; fuel nearby
           </h2>
           <div className="row-wrap">
             {['all', 'parking', 'fuel', 'ev'].map((cat) => (
@@ -117,7 +117,7 @@ export default function FacilitiesAndCommercePanel({
           <div className="card-header">
             <h2 className="card-title">
               <CreditCard size={18} />
-              Payments, QR &amp; Smart Toll
+              Payments &amp; toll
             </h2>
             <div className="row-wrap">
               <span className={`pill ${totalPending > 0 ? 'amber' : 'green'}`}>
@@ -153,10 +153,9 @@ export default function FacilitiesAndCommercePanel({
                   </svg>
                 </div>
                 <div>
-                  <div style={{ fontWeight: 800 }}>Mock QR Payment: {selectedBillForQr.title}</div>
-                  <div className="muted" style={{ color: '#fef3c7', margin: '4px 0 8px' }}>
-                    Amount: <strong>₹{selectedBillForQr.amountInr}</strong> (Simulated UPI — no real
-                    bank gateway)
+                  <div style={{ fontWeight: 800 }}>Scan to pay: {selectedBillForQr.title}</div>
+                  <div className="muted" style={{ color: 'var(--text)', margin: '4px 0 8px' }}>
+                    Amount: <strong>₹{selectedBillForQr.amountInr}</strong> — scan with any UPI app
                   </div>
                   <div className="row-wrap">
                     <button
@@ -168,7 +167,7 @@ export default function FacilitiesAndCommercePanel({
                       }}
                     >
                       <CheckCircle2 size={14} />
-                      Confirm Simulated QR Paid
+                      I've paid
                     </button>
                     <button
                       type="button"
@@ -208,7 +207,7 @@ export default function FacilitiesAndCommercePanel({
                       onClick={() => setSelectedBillForQr(b)}
                     >
                       <QrCode size={13} />
-                      Pay QR
+                      Pay
                     </button>
                   )}
                 </div>
@@ -222,7 +221,7 @@ export default function FacilitiesAndCommercePanel({
           <div className="card-header">
             <h2 className="card-title">
               <PackageCheck size={18} />
-              Loading &amp; Transport Billing
+              Goods transport bills
             </h2>
             <span className={`pill ${previewOverloaded ? 'red' : 'green'}`}>
               {previewLoadPct}% Capacity
@@ -290,7 +289,7 @@ export default function FacilitiesAndCommercePanel({
                 <div style={{ fontWeight: 700 }}>
                   Waybill {loadResult.bill.id} Created — ₹{loadResult.bill.amountInr}
                 </div>
-                <div className="muted" style={{ color: '#f1f5f9' }}>
+                <div className="muted" style={{ color: 'var(--text)' }}>
                   {loadResult.bill.details}
                 </div>
               </div>
