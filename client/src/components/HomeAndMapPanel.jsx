@@ -277,7 +277,8 @@ export default function HomeAndMapPanel({
     onStageChange?.(stage);
   }, [stage]);
 
-  // Coming back to the map mid-drive goes straight to the navigation screen
+  // Opening the app: the plain map, or straight back into navigation mid-drive.
+  // A route only looked at earlier doesn't come back; search to plan one.
   useEffect(() => {
     if (stageInitRef.current || !primary) return;
     stageInitRef.current = true;
@@ -286,7 +287,6 @@ export default function HomeAndMapPanel({
       setStage('nav');
       setNavigateToken((t) => t + 1); // zoom onto the car and follow it
     }
-    else if (activeRoute && activeRoute.id !== 'CORRIDOR-01') setStage('preview');
   }, [primary]);
 
   useEffect(() => () => stopListeningRef.current?.(), []);
@@ -527,6 +527,7 @@ export default function HomeAndMapPanel({
     setStage('explore');
     setSheetSnap('peek');
     setShowSteps(false);
+    setV2vOpen(false);
     setRecentreToken((t) => t + 1);
   }
 
@@ -717,9 +718,12 @@ export default function HomeAndMapPanel({
         ? PEEK_PX + 20
         : Math.round(window.innerHeight * 0.5);
   const isPreview = stage === 'preview' && Boolean(activeRoute) && !activeRoute.ended;
+  // Phones browsing the map (no route open) show no route line or signals
+  const showRouteOnMap = isNav || (routeShown && (usePlanner || stage !== 'explore'));
   // Phones browsing the map: just the map and search. The route sheet (Car / Bike, Start)
   // comes once a place is searched, and the signals once the drive starts.
-  const showV2vSheet = v2vOpen && stage === 'explore' && !usePlanner;
+  // V2V over the plain map (phones) or over navigation, so the drive carries on underneath
+  const showV2vSheet = v2vOpen && ((stage === 'explore' && !usePlanner) || isNav);
   const showSheet = usePlanner || isPreview || isNav || showV2vSheet;
   // Mid-route in the other mode, Start sets off afresh in the chosen one
   const midRoute = primary && primary.progress > 0 && primary.progress < 1 && plannedMode === travelMode;
@@ -950,11 +954,11 @@ export default function HomeAndMapPanel({
           onRoadGeometry={setRoadGeom}
           activeRoute={activeRoute}
           vehicles={vehicles}
-          signals={routeShown || isNav ? signals : []}
+          signals={showRouteOnMap ? signals : []}
           nextSignalId={nextSignal?.junctionId}
           hazardAlerts={hazardAlerts}
           emergencies={mapEmergencies}
-          hideRoute={!routeShown && !isNav}
+          hideRoute={!showRouteOnMap}
           onSelectLoc={handleSelectLoc}
         />
         {isNav && primary && (
@@ -970,6 +974,11 @@ export default function HomeAndMapPanel({
             onSos={(reason) => onTriggerSOS(reason, true)}
             chatUnread={chatUnread}
             onOpenChat={onOpenChat}
+            onOpenV2V={() => {
+              setV2vOpen(true);
+              setSheetSnap('half');
+            }}
+            v2vBadge={openHazards}
             onSafe={onResolveSOS}
             signalAdvisory={adminControls?.signalAdvisory !== false}
             hazardAlerts={hazardAlerts}
@@ -1252,15 +1261,23 @@ export default function HomeAndMapPanel({
       <BottomSheet
         snap={sheetSnap}
         onSnap={setSheetSnap}
-        className={isNav ? 'sheet-navigating' : usePlanner ? 'sheet-planner' : ''}
+        className={isNav && !showV2vSheet ? 'sheet-navigating' : usePlanner ? 'sheet-planner' : ''}
       >
         {usePlanner ? planner : isPreview ? previewContent : showV2vSheet ? (
           <>
             <div className="drive-head">
               <div className="drive-title">V2V</div>
-              <button type="button" className="round-btn" onClick={() => setV2vOpen(false)} aria-label="Close V2V">
-                <X size={18} />
-              </button>
+              {isNav ? (
+                // Over navigation: back to the drive, which never stopped
+                <button type="button" className="btn-continue" onClick={() => setV2vOpen(false)}>
+                  <Navigation size={16} />
+                  Continue
+                </button>
+              ) : (
+                <button type="button" className="round-btn" onClick={() => setV2vOpen(false)} aria-label="Close V2V">
+                  <X size={18} />
+                </button>
+              )}
             </div>
             {v2vContent}
           </>

@@ -28,8 +28,9 @@
   --shadow: 0 1px 2px rgba(60, 64, 67, 0.12), 0 2px 8px rgba(60, 64, 67, 0.1);
   --shadow-float: 0 2px 6px rgba(60, 64, 67, 0.2), 0 8px 24px rgba(60, 64, 67, 0.16);
   --tabbar-h: 64px;
-  --font-body: 'Barlow', 'Segoe UI', system-ui, sans-serif;
-  --font-display: 'Barlow Condensed', 'Barlow', 'Segoe UI', sans-serif;
+  /* Google Sans everywhere, like the Google Maps app (Roboto if it hasn't loaded) */
+  --font-body: 'Google Sans', 'Roboto', 'Segoe UI', system-ui, sans-serif;
+  --font-display: 'Google Sans', 'Roboto', 'Segoe UI', system-ui, sans-serif;
   font-family: var(--font-body);
   font-size: 15px;
   color-scheme: light;
@@ -1243,6 +1244,58 @@ input[type='range']::-webkit-slider-thumb {
   align-items: center;
   gap: 16px;
   margin-bottom: 4px;
+}
+
+.photo-picker-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.photo-picker-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Signed-in driver on the verify step: name, licence, then photo / edit buttons */
+.id-name {
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.id-licence {
+  margin-bottom: 8px;
+  color: var(--text-muted);
+  font-size: 13.5px;
+}
+
+.id-licence span {
+  color: var(--text);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.verify-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 14px 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.verify-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 16px;
+  font-weight: 600;
 }
 
 label.btn.disabled {
@@ -2886,15 +2939,8 @@ label.btn.disabled {
 }
 
 /* ===================================================================
-   Google Maps look for the map screens: Roboto, map markers, nav bar
+   Google Maps look for the map screens: map markers, nav bar
    =================================================================== */
-.home-screen,
-.app.on-home .tabbar,
-.voice-card {
-  --font-body: 'Roboto', 'Segoe UI', system-ui, sans-serif;
-  --font-display: 'Roboto', 'Segoe UI', system-ui, sans-serif;
-  font-family: var(--font-body);
-}
 
 .nav-banner-dist,
 .nav-eta-time,
@@ -2908,6 +2954,42 @@ label.btn.disabled {
 
 .drive-title {
   font-size: 26px;
+}
+
+/* Drive sheet, sized and weighted like Google Maps' directions card */
+.home-screen .drive-title {
+  font-size: 22px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+.home-screen .mode-tab {
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+
+.home-screen .drive-eta {
+  font-size: 22px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+.home-screen .drive-dist {
+  color: #70757a;
+}
+
+.home-screen .drive-note {
+  font-size: 14px;
+  color: #70757a;
+}
+
+.home-screen .btn-teal,
+.home-screen .btn-teal-outline {
+  padding: 9px 18px;
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
 }
 
 .gm-wrap,
@@ -3007,7 +3089,7 @@ label.btn.disabled {
   border-radius: 999px;
   background: #fff;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
-  font: 500 12px/1 'Roboto', sans-serif;
+  font: 500 12px/1 var(--font-body);
   color: #202124;
 }
 
@@ -3117,7 +3199,7 @@ label.btn.disabled {
   border-radius: 8px 8px 8px 0;
   background: #1a73e8;
   color: #fff;
-  font: 500 15px/1.2 'Roboto', sans-serif;
+  font: 500 15px/1.2 var(--font-body);
   white-space: nowrap;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
 }
@@ -3736,12 +3818,50 @@ label.btn.disabled {
 }
 
 .chat-moving {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
   padding: 14px 16px;
   border-top: 1px solid var(--border);
   background: var(--amber-bg);
   color: var(--amber-text);
   font-weight: 600;
   text-align: center;
+}
+
+.btn-passenger {
+  padding: 8px 18px;
+  border: 1.5px solid currentColor;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--amber-text);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.chat-passenger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-soft);
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.btn-link {
+  flex-shrink: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--teal);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
 }
 
 .chat-compose {
@@ -3841,6 +3961,36 @@ label.btn.disabled {
   position: absolute;
   top: -2px;
   right: -2px;
+}
+
+/* Back to navigation from the V2V or chat panel opened over it */
+.btn-continue {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 18px;
+  border: none;
+  border-radius: 999px;
+  background: var(--teal);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 500;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  cursor: pointer;
+}
+
+.nav-v2v {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 0;
+}
+
+.nav-v2v-label {
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
 }
 
 @media (max-width: 899px) {

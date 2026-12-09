@@ -92,7 +92,18 @@ function ChatMessage({ m, moving, busy, onSeen, onDirections, onReport, onDelete
  * "has anyone seen this?". While the vehicle moves you can read, listen and tap
  * "I've seen this", but typing and photos wait until you stop.
  */
-export default function ChatPanel({ chat, moving, onSend, onReport, onDelete, onDirections, onClose }) {
+export default function ChatPanel({
+  chat,
+  moving,
+  passenger = false, // typing while moving, as a passenger
+  onPassenger,
+  onSend,
+  onReport,
+  onDelete,
+  onDirections,
+  onClose,
+  onContinue,
+}) {
   const messages = chat?.messages || [];
   const [kind, setKind] = useState('update');
   const [text, setText] = useState('');
@@ -162,10 +173,18 @@ export default function ChatPanel({ chat, moving, onSend, onReport, onDelete, on
           </div>
           <div className="muted">Drivers within {chat?.radiusKm || 30} km • messages fade after a few hours</div>
         </div>
-        {onClose && (
-          <button type="button" className="round-btn" onClick={onClose} aria-label="Close chat">
-            <X size={18} />
+        {onContinue ? (
+          // Over navigation: back to the drive, which never stopped
+          <button type="button" className="btn-continue" onClick={onContinue}>
+            <Navigation size={16} />
+            Continue
           </button>
+        ) : (
+          onClose && (
+            <button type="button" className="round-btn" onClick={onClose} aria-label="Close chat">
+              <X size={18} />
+            </button>
+          )
         )}
       </div>
 
@@ -199,9 +218,23 @@ export default function ChatPanel({ chat, moving, onSend, onReport, onDelete, on
 
       {note && <div className={`chat-note ${note.level}`}>{note.text}</div>}
 
+      {passenger && (
+        <div className="chat-passenger">
+          <span>Passenger mode: the driver must not type.</span>
+          <button type="button" className="btn-link" onClick={() => onPassenger?.(false)}>
+            I’m driving
+          </button>
+        </div>
+      )}
+
       {moving ? (
         <div className="chat-moving">
-          Pull over to type or send a photo. New messages are read out while you drive.
+          <div>Pull over to type or send a photo. New messages are read out while you drive.</div>
+          {onPassenger && (
+            <button type="button" className="btn-passenger" onClick={() => onPassenger(true)}>
+              I’m a passenger
+            </button>
+          )}
         </div>
       ) : (
         <form className="chat-compose" onSubmit={send}>

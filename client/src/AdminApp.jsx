@@ -28,6 +28,10 @@ const CONTROL_LABELS = {
   overloadEnforcement: { label: 'Overload checks', desc: 'Flag trucks and buses carrying more than 100% load' },
   ambulancePriorityMode: { label: 'Ambulance priority (all signals)', desc: 'Hold signals green for emergency vehicles' },
   speedAlertSound: { label: 'Alert sounds', desc: 'Warning chimes and sirens on drivers’ phones' },
+  demoTraffic: {
+    label: 'Demo traffic',
+    desc: 'Show a pretend truck, shuttle and ambulance on every driver’s map, with their V2V messages. For demos only.',
+  },
 };
 
 const PACES = [

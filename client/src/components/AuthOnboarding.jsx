@@ -31,7 +31,7 @@ function FieldHint({ ok, children }) {
 }
 
 /** Round photo with a camera button; on phones it offers the front camera. */
-function PhotoPicker({ name, photo, onChange, onError, busy }) {
+function PhotoPicker({ name, photo, onChange, onError, busy, children = null, actions = null }) {
   async function handleFile(e) {
     const file = e.target.files?.[0];
     e.target.value = ''; // picking the same file again still fires
@@ -44,18 +44,22 @@ function PhotoPicker({ name, photo, onChange, onError, busy }) {
   }
   return (
     <div className="photo-picker">
-      <Avatar name={name} photo={photo} size={76} />
-      <div className="list-stack" style={{ gap: 6 }}>
-        <label className={`btn btn-sm ${busy ? 'disabled' : ''}`}>
-          <Camera size={14} />
-          {photo ? 'Change photo' : 'Add profile photo'}
-          <input type="file" accept="image/*" capture="user" hidden disabled={busy} onChange={handleFile} />
-        </label>
-        {photo && (
-          <button type="button" className="btn btn-sm btn-ghost" disabled={busy} onClick={() => onChange('')}>
-            Remove
-          </button>
-        )}
+      <Avatar name={name} photo={photo} size={children ? 64 : 76} />
+      <div className="photo-picker-body">
+        {children}
+        <div className="photo-picker-actions">
+          <label className={`btn btn-sm ${busy ? 'disabled' : ''}`}>
+            <Camera size={14} />
+            {photo ? 'Change photo' : children ? 'Add photo' : 'Add profile photo'}
+            <input type="file" accept="image/*" capture="user" hidden disabled={busy} onChange={handleFile} />
+          </label>
+          {photo && (
+            <button type="button" className="btn btn-sm btn-ghost" disabled={busy} onClick={() => onChange('')}>
+              Remove
+            </button>
+          )}
+          {actions}
+        </div>
       </div>
     </div>
   );
@@ -373,26 +377,24 @@ export default function AuthOnboarding({ user, onLogin, onRegister, onVerify, on
             busy={photoSaving}
             onChange={savePhoto}
             onError={(text) => setVerifyMsg({ level: 'red', text })}
-          />
-
-          <div className="card-header">
-            <div>
-              <div style={{ fontWeight: 700, fontSize: 15 }}>
-                <ShieldCheck
-                  size={17}
-                  color="#e3262b"
-                  style={{ verticalAlign: 'middle', marginRight: 6 }}
-                />
-                Verify Driver Identity
-              </div>
-              <div className="muted" style={{ marginTop: 2 }}>
-                Signed in as <strong>{user.name}</strong> • Licence{' '}
-                <strong>{user.licenceNo}</strong>
-              </div>
+            actions={
+              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setStep(1)}>
+                <ArrowLeft size={14} /> Edit licence
+              </button>
+            }
+          >
+            <div className="id-name">{user.name}</div>
+            <div className="id-licence">
+              Licence <span>{user.licenceNo}</span>
             </div>
-            <button type="button" className="btn btn-sm" onClick={() => setStep(1)}>
-              <ArrowLeft size={14} /> Edit Licence
-            </button>
+          </PhotoPicker>
+
+          <div className="verify-head">
+            <div className="verify-title">
+              <ShieldCheck size={18} color="#e3262b" />
+              Verify driver identity
+            </div>
+            <div className="muted">Choose any one check below to continue.</div>
           </div>
 
           {verifyMsg && (

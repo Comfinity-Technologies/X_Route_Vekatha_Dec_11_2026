@@ -781,7 +781,7 @@ const V2V_HAZARDS = [
  * Respects the admin "V2V Mesh Alert Broadcast" switch.
  */
 function generateAutoV2VAlerts(state, activeRoute, routeLenM) {
-  if (!state.adminControls?.v2vBroadcast) return;
+  if (!state.adminControls?.v2vBroadcast || !state.adminControls?.demoTraffic) return;
 
   const now = Date.now();
   // Lazily created so older persisted offline states keep working

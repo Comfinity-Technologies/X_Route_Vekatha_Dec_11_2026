@@ -4,6 +4,7 @@ import {
   ChevronUp,
   MessageCircle,
   Navigation,
+  Radio,
   Search,
   Siren,
   Split,
@@ -79,6 +80,8 @@ export default function NavigationOverlay({
   onSos,
   onSafe,
   chatUnread = 0,
+  onOpenV2V, // V2V panel over the drive: message other drivers without leaving navigation
+  v2vBadge = 0,
   onOpenChat,
   hazardAlerts = [],
   following,
@@ -466,6 +469,13 @@ export default function NavigationOverlay({
       {reportNote && <div className={`nav-toast ${reportNote.level}`}>{reportNote.text}</div>}
 
       <div className={`nav-speedo${overLimit ? ' over' : ''}`}>
+        {onOpenV2V && !arrived && (
+          <button type="button" className="nav-fab nav-chat nav-v2v" onClick={onOpenV2V} aria-label="V2V: message other drivers" title="V2V">
+            <Radio size={20} />
+            <span className="nav-v2v-label">V2V</span>
+            {v2vBadge > 0 && <span className="tab-badge nav-chat-badge">{v2vBadge > 9 ? '9+' : v2vBadge}</span>}
+          </button>
+        )}
         {onOpenChat && !arrived && (
           <button type="button" className="nav-fab nav-chat" onClick={onOpenChat} aria-label="Nearby chat" title="Nearby chat">
             <MessageCircle size={21} />

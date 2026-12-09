@@ -1148,9 +1148,10 @@ export function createApp() {
     if (kind === 'seen' && !parent) {
       return res.status(404).json({ ok: false, message: 'That post has ended.' });
     }
-    // "I've seen this" is one tap, so it works while driving; typing and photos don't
+    // "I've seen this" is one tap, so it works while driving; typing and photos don't,
+    // unless the phone's user said they're a passenger
     const primary = getPrimaryVehicle(sim);
-    if (kind !== 'seen' && primary?.speedKmh > 0) {
+    if (kind !== 'seen' && !body.passenger && primary?.speedKmh > 0) {
       return res.status(409).json({ ok: false, code: 'moving', message: 'Pull over to type. You can read and listen while driving.' });
     }
     const text = String(body.text || '').trim().slice(0, CHAT_TEXT_MAX);

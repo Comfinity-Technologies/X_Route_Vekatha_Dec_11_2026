@@ -337,6 +337,9 @@ export const INITIAL_ADMIN_CONTROLS = {
   overloadEnforcement: true,
   ambulancePriorityMode: false,
   speedAlertSound: true,
+  // The simulated truck, shuttle and ambulance on each driver's map, and their automatic
+  // V2V messages. Off for real use; the admin turns it on to demo the app alone.
+  demoTraffic: false,
 };
 
 export const KNOWN_CITIES = {

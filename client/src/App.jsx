@@ -81,6 +81,7 @@ export default function App() {
   const [controls, setControls] = useState(null); // system switches the admin sets
   const [chat, setChat] = useState(null); // nearby chat: { messages, radiusKm, offline }
   const [chatOpen, setChatOpen] = useState(false); // the chat sheet over the navigation screen
+  const [passenger, setPassenger] = useState(false); // "I'm a passenger": may type in chat while moving
   const [readChatIds, setReadChatIds] = useState(() => new Set());
   // One-shot requests to the map screen, cleared once it has acted on them
   const [mapRequest, setMapRequest] = useState(null); // 'preview' (show the new route) | 'navigate'
@@ -261,7 +262,7 @@ export default function App() {
   const refreshChat = useCallback(async () => setChat(await iboxApi.getChat()), []);
 
   async function handleSendChat(payload) {
-    const res = await iboxApi.sendChat({ ...payload, latLng: await gpsFixIfOn() });
+    const res = await iboxApi.sendChat({ ...payload, passenger, latLng: await gpsFixIfOn() });
     await refreshChat();
     return res;
   }
@@ -292,6 +293,9 @@ export default function App() {
   }
 
   async function handleLogout() {
+    // Signing out ends any trip, so the next sign-in opens on the plain map
+    await iboxApi.updateTelemetry({ endTrip: true }).catch(() => {});
+    setTripPlanned(false);
     const res = await iboxApi.logout();
     if (res?.user) setUser(res.user);
     setActiveTab('auth');
@@ -504,7 +508,7 @@ export default function App() {
             routeShown={routeShown}
             corridorData={corridorData}
             simPace={simPace}
-            vehicles={vehicles}
+            vehicles={controls?.demoTraffic ? vehicles : vehicles.filter((v) => v.isPrimary)}
             signals={signals}
             v2vMessages={v2vMessages}
             hazardAlerts={hazardAlerts}
@@ -562,7 +566,9 @@ export default function App() {
         {effectiveTab === 'chat' && (
           <ChatPanel
             chat={chat}
-            moving={moving}
+            moving={moving && !passenger}
+            passenger={moving && passenger}
+            onPassenger={setPassenger}
             onSend={handleSendChat}
             onReport={handleReportChat}
             onDelete={handleDeleteChat}
@@ -604,12 +610,14 @@ export default function App() {
         <div className="chat-overlay" role="dialog" aria-label="Nearby chat">
           <ChatPanel
             chat={chat}
-            moving={moving}
+            moving={moving && !passenger}
+            passenger={moving && passenger}
+            onPassenger={setPassenger}
             onSend={handleSendChat}
             onReport={handleReportChat}
             onDelete={handleDeleteChat}
             onDirections={handleChatDirections}
-            onClose={() => setChatOpen(false)}
+            onContinue={() => setChatOpen(false)}
           />
         </div>
       )}
