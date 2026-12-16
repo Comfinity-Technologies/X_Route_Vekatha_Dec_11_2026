@@ -278,17 +278,22 @@ async function querySignals(line) {
     `[out:json][timeout:50];` +
     `node(around:${SIGNAL_SNAP_M},${around})[highway=traffic_signals]->.s;` +
     `.s out;way(bn.s)[highway];out body;`;
+  return runOverpass(query, { purpose: 'traffic signal simulation' });
+}
+
+/** Runs an Overpass query: its elements, or null when every server is busy or down. */
+async function runOverpass(query, { purpose, timeoutMs = 55000, backoffMs = OVERPASS_BACKOFF_MS } = {}) {
   const headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
   // overpass-api.de refuses requests without a descriptive User-Agent (HTTP 406).
   // Browsers send their own and forbid setting it, so only the server adds one.
-  if (typeof window === 'undefined') headers['User-Agent'] = 'Vegatha-iBox/1.0 (traffic signal simulation)';
+  if (typeof window === 'undefined') headers['User-Agent'] = `Vegatha-iBox/1.0 (${purpose})`;
 
   // The public servers often answer "at capacity"; they ask for exponential backoff
-  for (const waitMs of OVERPASS_BACKOFF_MS) {
+  for (const waitMs of backoffMs) {
     if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
     for (const url of OVERPASS_URLS) {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 55000);
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const res = await fetch(url, {
           method: 'POST',
@@ -557,4 +562,134 @@ export async function findDetour(start, end, avoid) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+// --- Hospitals near a car, for a medical emergency ---
+// Geoapify's Places API first when the server has its key (fullest list, with phone
+// numbers, ~2 s); then Photon (OpenStreetMap search, no key, ~1 s); Overpass is complete
+// but often takes half a minute when busy, so it is only the last resort.
+const GEOAPIFY_PLACES_URL = 'https://api.geoapify.com/v2/places';
+const PHOTON_URL = 'https://photon.komoot.io/api/';
+
+async function hospitalsFromGeoapify(latLng, radiusM, key) {
+  const at = `${latLng[1]},${latLng[0]}`; // Geoapify wants lon,lat
+  const params = new URLSearchParams({
+    categories: 'healthcare.hospital',
+    filter: `circle:${at},${Math.round(radiusM)}`,
+    bias: `proximity:${at}`,
+    limit: '40',
+    lang: 'en',
+    apiKey: key,
+  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const res = await fetch(`${GEOAPIFY_PLACES_URL}?${params}`, { signal: controller.signal });
+    const data = res.ok ? await res.json() : null;
+    if (!Array.isArray(data?.features)) return null;
+    return data.features.map((f) => {
+      const p = f.properties || {};
+      return {
+        id: `geo/${p.place_id}`,
+        name: p.name,
+        area: [p.suburb, p.district, p.city].find((a) => a && !/^ward\b/i.test(a)) || '',
+        latLng: [Number(p.lat), Number(p.lon)],
+        emergency: (p.categories || []).some((c) => c.startsWith('emergency')),
+        phone: p.contact?.phone || null,
+      };
+    });
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+const hospitalsCache = new Map(); // ~2 km grid cell -> { atMs, list }
+const HOSPITALS_TTL_MS = 30 * 60 * 1000;
+
+async function hospitalsFromPhoton(latLng) {
+  const params = new URLSearchParams({
+    q: 'hospital',
+    lat: String(latLng[0]),
+    lon: String(latLng[1]),
+    osm_tag: 'amenity:hospital',
+    limit: '40',
+    location_bias_scale: '0.1',
+    zoom: '12',
+  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const res = await fetch(`${PHOTON_URL}?${params}`, { signal: controller.signal });
+    const data = res.ok ? await res.json() : null;
+    if (!Array.isArray(data?.features)) return null;
+    return data.features.map((f) => {
+      const p = f.properties || {};
+      const [lng, lat] = f.geometry?.coordinates || [];
+      return {
+        id: `${p.osm_type || 'X'}/${p.osm_id}`,
+        name: p.name,
+        // "Ward 51" is a municipal number nobody knows a place by
+        area: [p.district, p.city, p.county].find((a) => a && !/^ward\b/i.test(a)) || '',
+        latLng: [lat, lng],
+        emergency: false,
+        phone: null,
+      };
+    });
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function hospitalsFromOverpass(latLng, radiusM) {
+  const query =
+    `[out:json][timeout:25];` +
+    `nwr["amenity"="hospital"](around:${Math.round(radiusM)},${latLng[0].toFixed(5)},${latLng[1].toFixed(5)});` +
+    `out center tags 80;`;
+  const elements = await runOverpass(query, { purpose: 'medical emergency hospital search', timeoutMs: 30000, backoffMs: [0] });
+  return elements?.map((el) => {
+    const tags = el.tags || {};
+    return {
+      id: `${el.type}/${el.id}`,
+      name: tags.name || tags['name:en'],
+      area: tags['addr:city'] || tags['addr:district'] || '',
+      latLng: el.type === 'node' ? [el.lat, el.lon] : el.center && [el.center.lat, el.center.lon],
+      emergency: tags.emergency === 'yes',
+      phone: tags.phone || tags['contact:phone'] || null,
+    };
+  }) || null;
+}
+
+const SPECIALIST_RE = /\b(eye|eyes|dental|dent|ent|skin|derma\w*|diabet\w*|fertility|ivf|hair|cosmetic|physio\w*|ayurved\w*|homoeo\w*|homeo\w*|siddha)\b/i;
+
+function specialistPenaltyKm(h) {
+  return SPECIALIST_RE.test(h.name) ? 3 : 0;
+}
+
+/**
+ * Hospitals within `radiusM` of `latLng`, nearest first (straight-line distance):
+ * [{ id, name, area, latLng, distanceKm, emergency, phone }]. Null when nothing could be asked.
+ */
+export async function fetchNearbyHospitals(latLng, { radiusM = 20000, limit = 8, geoapifyKey } = {}) {
+  const cell = latLng.map((v) => (Math.round(v * 50) / 50).toFixed(2)).join(',');
+  const cached = hospitalsCache.get(cell);
+  let list = cached && Date.now() - cached.atMs < HOSPITALS_TTL_MS ? cached.list : null;
+  if (!list) {
+    const found =
+      (geoapifyKey && (await hospitalsFromGeoapify(latLng, radiusM, geoapifyKey))) ||
+      (await hospitalsFromPhoton(latLng)) ||
+      (await hospitalsFromOverpass(latLng, radiusM));
+    if (!found) return null;
+    // A bare "Hospital" with no name tells the driver nothing
+    list = found.filter((h) => h.latLng?.every(Number.isFinite) && h.name && !/^hospital$/i.test(h.name.trim()));
+    hospitalsCache.set(cell, { atMs: Date.now(), list });
+  }
+  return list
+    .map((h) => ({ ...h, distanceKm: Number((metersBetween(latLng, h.latLng) / 1000).toFixed(1)) }))
+    .filter((h) => h.distanceKm * 1000 <= radiusM)
+    // An eye or dental clinic can't take a heart attack: those count as 3 km further away
+    .sort((a, b) => a.distanceKm + specialistPenaltyKm(a) - (b.distanceKm + specialistPenaltyKm(b)))
+    .slice(0, limit);
 }

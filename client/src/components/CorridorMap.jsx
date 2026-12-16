@@ -20,6 +20,8 @@ const SIGNAL_HEX = {
   green: '#1e9e4a',
   amber: '#f29900',
   red: '#d93025',
+  wait: '#9aa0a6', // green wave: no speed reaches it on green, a short wait
+  passed: '#bdc1c6',
 };
 
 const TRAFFIC_HEX = {
@@ -167,6 +169,14 @@ function escapeHtml(text) {
 }
 
 function sosTip(e) {
+  if (e.kind === 'vip') {
+    const away = e.distanceKm != null ? ` • ${formatAway(e.distanceKm)}` : '';
+    return `VIP movement with ${escapeHtml(e.from)}${away} — expect the road to be cleared`;
+  }
+  if (e.kind === 'medical') {
+    const away = e.distanceKm != null ? ` • ${formatAway(e.distanceKm)}` : '';
+    return `Medical emergency: ${escapeHtml(e.from)} is taking a patient to ${escapeHtml(e.hospital || 'hospital')}${away} — please give way`;
+  }
   if (e.mine) return `Your SOS — drivers nearby can see this: ${escapeHtml(e.reason)}`;
   const away = e.distanceKm != null ? ` • ${formatAway(e.distanceKm)}` : '';
   return `SOS: ${escapeHtml(e.from)} needs help${away} — ${escapeHtml(e.reason)}`;
@@ -182,7 +192,12 @@ export default function CorridorMap({
   showEmergency = true,
   highlightQuery = '',
   hazardAlerts = [],
-  emergencies = [], // live SOS pins: yours and other drivers'
+  emergencies = [], // live SOS pins (yours and other drivers') and medical cars (kind: 'medical')
+  medicalMode = false, // this car is rushing a patient to hospital: a hospital badge on it
+  vipMode = false, // this car is on a VIP movement: a purple badge on it
+  hospitals = [], // during a medical emergency: the nearest hospitals, pinned to tap and go
+  headingToHospital = null, // name of the hospital being driven to
+  onHospitalGo, // (hospitalId) from a hospital pin's popup
   hideRoute = false, // no trip planned yet: map without a route or its signals
   onSelectLoc,
   compact = false,
@@ -221,7 +236,9 @@ export default function CorridorMap({
   const [pendingFollow, setPendingFollow] = useState(false); // Start Drive: follow once the map is ready
   const followRef = useRef(false);
   followRef.current = follow || pendingFollow; // either way, don't re-frame the whole route
-  const markerRefs = useRef({ vehicles: new Map(), signals: new Map(), hazards: new Map(), sos: new Map() });
+  const markerRefs = useRef({ vehicles: new Map(), signals: new Map(), hazards: new Map(), sos: new Map(), hospitals: new Map() });
+  const hospitalGoRef = useRef(onHospitalGo); // the pins' popups outlive renders: read the latest
+  hospitalGoRef.current = onHospitalGo;
   const isOnline = mapMode !== 'offline';
 
   const waypoints = activeRoute?.waypoints || ROUTE_WAYPOINTS;
@@ -262,7 +279,7 @@ export default function CorridorMap({
       markersLayerRef.current = null;
       baseLayersRef.current = [];
       fittedRouteKeyRef.current = null;
-      markerRefs.current = { vehicles: new Map(), signals: new Map(), hazards: new Map(), sos: new Map() };
+      markerRefs.current = { vehicles: new Map(), signals: new Map(), hazards: new Map(), sos: new Map(), hospitals: new Map() };
     };
   }, [isOnline]);
 
@@ -446,7 +463,12 @@ export default function CorridorMap({
         `<div class="lf-signal${isNext ? ' next' : ''}" style="--c:${hex}"><span class="lf-lamp"></span><span class="lf-tag">${isNext ? 'NEXT ' : ''}${s.junctionId} • ${s.remainingSec}s</span></div>`,
         { zIndexOffset: 100 }
       );
-      setTip(refs.signals.get(s.junctionId).marker, `${s.junctionId} ${s.name}: ${s.color.toUpperCase()} (${s.remainingSec}s)`);
+      setTip(
+        refs.signals.get(s.junctionId).marker,
+        s.label !== undefined
+          ? `${s.junctionId} ${s.name}: ${s.label || 'passed'}`
+          : `${s.junctionId} ${s.name}: ${s.color.toUpperCase()} (${s.remainingSec}s)`
+      );
     });
     prune(refs.signals, liveSignals);
 
@@ -464,7 +486,9 @@ export default function CorridorMap({
         : null;
       const heading = ahead ? bearingDeg(latLng, ahead) : 0;
       const mark = v.isPrimary
-        ? `<span class="lf-arrow" style="transform: rotate(${Math.round(heading)}deg)"></span>`
+        ? `<span class="lf-arrow" style="transform: rotate(${Math.round(heading)}deg)"></span>${
+            medicalMode ? '<span class="lf-medical-badge">✚</span>' : ''
+          }${vipMode ? '<span class="lf-medical-badge lf-vip-badge">★</span>' : ''}`
         : '<span class="lf-dot"></span>';
       upsert(
         refs.vehicles,
@@ -509,21 +533,72 @@ export default function CorridorMap({
     emergencies.forEach((e) => {
       if (!e.latLng) return;
       liveSos.add(e.id);
+      const mark =
+        e.kind === 'medical'
+          ? '<span class="lf-sos-mark lf-medical-mark">✚</span>'
+          : e.kind === 'vip'
+            ? '<span class="lf-sos-mark lf-vip-mark">VIP</span>'
+            : '<span class="lf-sos-mark">SOS</span>';
       upsert(
         refs.sos,
         e.id,
         e.latLng,
-        `<div class="lf-hazard lf-sos"><span class="lf-sos-mark">SOS</span><span class="lf-tag">${escapeHtml(e.from)}</span></div>`,
+        `<div class="lf-hazard lf-sos">${mark}<span class="lf-tag">${escapeHtml(e.from)}</span></div>`,
         { zIndexOffset: 950 }
       );
       setTip(refs.sos.get(e.id).marker, sosTip(e));
     });
     prune(refs.sos, liveSos);
 
+    // Medical emergency on: the nearest hospitals; tap one for its Go button
+    const liveHospitals = new Set();
+    hospitals.forEach((h) => {
+      if (!h.latLng) return;
+      liveHospitals.add(h.id);
+      const current = headingToHospital === h.name;
+      const marker = upsert(
+        refs.hospitals,
+        h.id,
+        h.latLng,
+        `<div class="lf-hazard lf-sos"><span class="lf-sos-mark lf-medical-mark lf-hospital${current ? ' current' : ''}">✚</span><span class="lf-tag">${escapeHtml(h.name)}</span></div>`,
+        { zIndexOffset: 900 }
+      );
+      setTip(marker, `${escapeHtml(h.name)} • ${h.distanceKm} km away${current ? ' • driving here' : ''}`);
+      if (!marker.getPopup()) {
+        const box = document.createElement('div');
+        box.className = 'gm-place-popup';
+        const title = document.createElement('div');
+        title.className = 'gm-place-name';
+        title.textContent = h.name;
+        const go = document.createElement('button');
+        go.type = 'button';
+        go.className = 'gm-place-go gm-hospital-go';
+        go.textContent = 'Go — fastest route';
+        const note = document.createElement('div');
+        note.className = 'gm-hospital-note';
+        box.append(title, go, note);
+        go.onclick = async () => {
+          go.disabled = true;
+          note.textContent = '';
+          try {
+            const res = await hospitalGoRef.current?.(h.id);
+            if (res?.ok === false) note.textContent = res.message || 'Could not plan a route there.';
+            else marker.closePopup();
+          } catch {
+            note.textContent = 'Going there needs the live server connection.';
+          } finally {
+            go.disabled = false;
+          }
+        };
+        marker.bindPopup(box);
+      }
+    });
+    prune(refs.hospitals, liveHospitals);
+
     if (follow && primaryLatLng && leafletMapRef.current) {
       leafletMapRef.current.panTo(followCentre(primaryLatLng), { animate: true, duration: 0.5, easeLinearity: 1 });
     }
-  }, [isOnline, signals, vehicles, nextSignalId, roadGeom, follow, hazardAlerts, emergencies]);
+  }, [isOnline, signals, vehicles, nextSignalId, roadGeom, follow, hazardAlerts, emergencies, medicalMode, vipMode, hospitals, headingToHospital]);
 
   // Navigation keeps the car low on screen so more of the road ahead shows
   function followCentre(latLng) {
@@ -607,6 +682,11 @@ export default function CorridorMap({
           nextSignalId={nextSignalId}
           hazardAlerts={hazardAlerts}
           emergencies={emergencies}
+          medicalMode={medicalMode}
+          vipMode={vipMode}
+          hospitals={hospitals}
+          headingToHospital={headingToHospital}
+          onHospitalGo={onHospitalGo}
           hideRoute={hideRoute}
           mapMode={mapMode}
           onMapMode={setMapMode}

@@ -7,9 +7,9 @@ import { formatDuration, formatNavDistance, remainingTrip, unlockSpeech } from '
 import { getPositionOnce, MY_LOCATION } from '../utils/gps.js';
 
 const PRESETS = [
-  ['Palakkad', 'Coimbatore'],
-  ['Coimbatore', 'Chennai'],
-  ['Chennai', 'Bengaluru'],
+  ['Trivandrum', 'Bengaluru'],
+  ['Trivandrum', 'Chennai'],
+  ['Trivandrum', 'Palakkad'],
 ];
 
 const MODES = [
@@ -23,7 +23,7 @@ const TRAFFIC_TEXT = {
   heavy: { cls: 'red', text: 'Heavy traffic on the way' },
 };
 
-const ARRIVAL_WORD = { green: 'Green', amber: 'Amber', red: 'Red' };
+const ARRIVAL_WORD = { green: 'Green', amber: 'Amber', red: 'Red', wait: 'Short wait' };
 
 function greeting() {
   const h = new Date().getHours();
@@ -314,6 +314,12 @@ export default function TripHome({
               {signals.length} signal{signals.length === 1 ? '' : 's'}
               {signals.length > 0 && ` • ${plan.greenWaveCount} green on arrival`}
             </span>
+            {plan?.greenWave && signals.length > 0 && (
+              <span className="eta-green">
+                Green wave: follow the advised speed for no red lights
+                {plan.greenWaveStartDelaySec > 0 && ` • start in ~${plan.greenWaveStartDelaySec}s for more greens`}
+              </span>
+            )}
           </div>
 
           {signals.length > 0 && (
@@ -345,7 +351,13 @@ export default function TripHome({
                       {s.distanceLabel} • reach in {s.etaLabel}
                     </div>
                   </div>
-                  <span className={`pill ${s.arrivalColor}`}>{ARRIVAL_WORD[s.arrivalColor]} on arrival</span>
+                  <span className={`pill ${s.arrivalColor}`}>
+                    {!plan.greenWave
+                      ? `${ARRIVAL_WORD[s.arrivalColor]} on arrival`
+                      : s.arrivalColor === 'green'
+                        ? `Green at ${s.recommendedSpeedKmh} km/h`
+                        : `Short wait ~${s.waitSec}s`}
+                  </span>
                 </div>
               ))}
             </div>

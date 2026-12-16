@@ -58,9 +58,9 @@ const TRAFFIC_LABEL = {
 };
 
 const PRESETS = [
-  ['Palakkad', 'Coimbatore'],
-  ['Coimbatore', 'Chennai'],
-  ['Chennai', 'Bengaluru'],
+  ['Trivandrum', 'Bengaluru'],
+  ['Trivandrum', 'Chennai'],
+  ['Trivandrum', 'Palakkad'],
 ];
 
 // Category chips under the search bar, like Google Maps: all these places always show on
@@ -87,6 +87,10 @@ const TRAFFIC_NOTE = {
   moderate: { cls: 'amber', text: 'Fastest route now, some slow traffic' },
   heavy: { cls: 'red', text: 'Fastest route now due to traffic conditions' },
 };
+
+const NO_HOSPITALS = []; // one empty list, so the map doesn't redraw pins for nothing
+// A medical emergency shows only hospitals on the map: no hotels, restaurants or petrol
+const HOSPITALS_ONLY = ['hospital'];
 
 // Bottom sheet resting heights on phones, as fractions of the screen below the search bar
 const SHEET_SNAPS = ['peek', 'half', 'full'];
@@ -185,6 +189,15 @@ export default function HomeAndMapPanel({
   sosState = null, // this driver's own SOS
   onTriggerSOS,
   onResolveSOS,
+  medical = null, // this car's medical emergency, when on
+  medicalCars = [], // other cars within 30 km rushing a patient to hospital
+  vip = null, // this car's VIP movement, when on
+  vipCars = [], // VIP movements within 30 km
+  onStartVip,
+  onEndVip,
+  onStartMedical,
+  onGoToHospital,
+  onEndMedical,
   carsOnline = 1,
   adminControls,
   user,
@@ -238,6 +251,7 @@ export default function HomeAndMapPanel({
   const { fix: gpsFix, error: gpsError } = useRealGps(gpsMode);
   const gpsRef = useRef({ offCount: 0, lastSentMs: 0, lastRerouteMs: 0, rerouting: false });
   const stopListeningRef = useRef(null);
+  const hospitalTripRef = useRef(null); // name of the hospital a medical emergency drives to
   const stageInitRef = useRef(false);
 
   const [v2vDraft, setV2vDraft] = useState('Highway blocked due to accident, take alternate route');
@@ -523,6 +537,7 @@ export default function HomeAndMapPanel({
   // ✕ while navigating, or arriving: the trip is over, like Google Maps. Back to the plain
   // map with the car where it is, and no Resume (the server remembers it ended).
   function endNavigation() {
+    hospitalTripRef.current = null;
     stopSpeaking();
     onTelemetryChange({ endTrip: true, liveLocation: false, speedKmh: 0 });
     setStage('explore');
@@ -539,7 +554,7 @@ export default function HomeAndMapPanel({
 
   // Where "near me" is, for the category chips
   function currentArea() {
-    if (!activeRoute || activeRoute.id === 'CORRIDOR-01') return 'Koramangala';
+    if (!activeRoute || activeRoute.id === 'CORRIDOR-01') return 'Thampanoor, Thiruvananthapuram';
     return (primary?.progress || 0) > 0.5 ? activeRoute.to : activeRoute.from;
   }
 
@@ -681,17 +696,61 @@ export default function HomeAndMapPanel({
     };
   });
 
+  // Green wave: a signal ahead shows what you'll meet at the advised speed — green, or a grey
+  // short wait where no speed makes it. Never red or amber; the lights keep their real timing.
+  const greenWaveOn = adminControls?.greenWave !== false;
+  // Each signal ahead: how far, and the speed to hold on the way to it for a green
+  const liveAdvice = primary?.signalAdvice;
+  const waveAhead = new Map((liveAdvice?.greenWaveAhead || []).map((w) => [w.junctionId, w]));
+  function greenWaveView(s, isNext) {
+    const w = waveAhead.get(s.junctionId);
+    let onGreen = true;
+    let kmh = null;
+    let waitSec = 0;
+    if (w) {
+      ({ onGreen, kmh, waitSec } = w);
+    } else if (s.arrivalColor) {
+      // The trip plan's green wave (from the start of the route)
+      onGreen = s.arrivalColor === 'green';
+      kmh = s.recommendedSpeedKmh;
+      waitSec = s.waitSec;
+    } else if (isNext) {
+      onGreen = s.curColor === 'green';
+    }
+    const waveText = !onGreen ? `Wait ${waitSec}s` : kmh ? `${kmh} km/h` : 'Green';
+    return { ...s, realColor: s.curColor, curColor: onGreen ? 'green' : 'wait', waveText, waveKmh: onGreen ? kmh : null };
+  }
+
   const upcomingSignals = orderedSignals
     .filter((s) => s.isAhead)
-    .sort((a, b) => a.aheadM - b.aheadM);
+    .sort((a, b) => a.aheadM - b.aheadM)
+    .map((s, i) => (greenWaveOn ? greenWaveView(s, i === 0) : s));
   const passedSignals = orderedSignals.filter((s) => !s.isAhead);
+  // The map's signal lamps follow the same rule, and the next few are labelled with their
+  // distance and speed ("1.2 km · 42 km/h"); ones already passed are greyed out
+  const MAP_LABELLED = 6;
+  const waveById = new Map(upcomingSignals.map((s, i) => [s.junctionId, { s, i }]));
+  const mapSignals = !greenWaveOn
+    ? signals
+    : signals.map((sig) => {
+        const hit = waveById.get(sig.junctionId);
+        if (!hit) return { ...sig, color: 'passed', label: '' };
+        const { s, i } = hit;
+        const label = i < MAP_LABELLED ? `${formatDistanceDisplay(s.aheadM)} · ${s.waveText}` : '';
+        return { ...sig, color: s.curColor, label };
+      });
   const nextSignal = upcomingSignals[0] || null;
   const followingSignals = upcomingSignals.slice(1);
   // Your own SOS is pinned on your map too, alongside other drivers' ones
-  const mapEmergencies =
-    sosState?.active && sosState.latLng
-      ? [{ id: 'my-sos', mine: true, from: 'You', reason: sosState.message, latLng: sosState.latLng }, ...emergencies]
-      : emergencies;
+  // and cars rushing a patient to hospital: a hospital symbol that moves with them
+  const mapEmergencies = [
+    ...(sosState?.active && sosState.latLng
+      ? [{ id: 'my-sos', mine: true, from: 'You', reason: sosState.message, latLng: sosState.latLng }]
+      : []),
+    ...emergencies,
+    ...medicalCars.map((m) => ({ ...m, kind: 'medical' })),
+    ...vipCars.map((m) => ({ ...m, kind: 'vip' })),
+  ];
   const openHazards = hazardAlerts.filter((h) => h.status === 'new').length;
   const isDemoCorridor = !activeRoute || activeRoute.id === 'CORRIDOR-01';
   const traffic = TRAFFIC_LABEL[primary?.position?.traffic || 'clear'] || TRAFFIC_LABEL.clear;
@@ -709,6 +768,10 @@ export default function HomeAndMapPanel({
   const chosenMode = modeTimes.find((m) => m.id === travelMode) || modeTimes[0];
   const trafficNote = TRAFFIC_NOTE[fullTrip.traffic] || TRAFFIC_NOTE.clear;
   const isNav = stage === 'nav';
+  // The hospital a medical emergency is driving to; remembered after arrival ends the
+  // emergency, so the arrival card can say the patient is at the hospital
+  if (medical?.hospital?.name) hospitalTripRef.current = medical.hospital.name;
+  const atHospitalTrip = isNav && Boolean(hospitalTripRef.current) && hospitalTripRef.current === routeTo;
   const usePlanner = Boolean(planner) && !isNav;
   const isPhone = typeof window !== 'undefined' && window.innerWidth < 900;
   // How much of the map the bottom sheet hides, so framing keeps the route in view
@@ -859,6 +922,7 @@ export default function HomeAndMapPanel({
           <div className="drive-note">
             {preTravelPlan.totalSignals} traffic signal{preTravelPlan.totalSignals === 1 ? '' : 's'}
             {preTravelPlan.totalSignals > 0 && <> • green wave {preTravelPlan.greenWaveCount}/{preTravelPlan.totalSignals}</>}
+            {preTravelPlan.greenWaveStartDelaySec > 0 && <> • start in ~{preTravelPlan.greenWaveStartDelaySec}s for more greens</>}
             {activeRoute?.avoiding && <> • avoiding {activeRoute.avoiding.place}</>}
           </div>
         )}
@@ -924,7 +988,11 @@ export default function HomeAndMapPanel({
                 </div>
               </div>
               <span className={`pill ${ps.arrivalColor}`} style={{ fontSize: 11, padding: '2px 8px' }}>
-                {ps.arrivalColor} on arrival
+                {!preTravelPlan.greenWave
+                  ? `${ps.arrivalColor} on arrival`
+                  : ps.arrivalColor === 'green'
+                    ? `Green at ${ps.recommendedSpeedKmh} km/h`
+                    : `Short wait ~${ps.waitSec}s`}
               </span>
             </div>
           ))}
@@ -945,7 +1013,8 @@ export default function HomeAndMapPanel({
           overviewToken={overviewToken}
           followOffset={isNav ? 0.24 : 0}
           gpsPosition={gpsMode && gpsFix && !onRoute ? gpsFix.latLng : null}
-          placeFilter={placeFilter}
+          placeFilter={medical ? HOSPITALS_ONLY : placeFilter}
+          showFacilities={!medical}
           onPlaceDirections={directionsToPlace}
           onMapClick={handleMapClick}
           focusSignal={focusSignal}
@@ -957,10 +1026,15 @@ export default function HomeAndMapPanel({
           onRoadGeometry={setRoadGeom}
           activeRoute={activeRoute}
           vehicles={vehicles}
-          signals={showRouteOnMap ? signals : []}
+          signals={showRouteOnMap ? mapSignals : []}
           nextSignalId={nextSignal?.junctionId}
           hazardAlerts={hazardAlerts}
           emergencies={mapEmergencies}
+          medicalMode={Boolean(medical)}
+          vipMode={Boolean(vip)}
+          hospitals={medical?.hospitals || NO_HOSPITALS}
+          headingToHospital={medical?.hospital?.name || null}
+          onHospitalGo={onGoToHospital}
           hideRoute={!showRouteOnMap}
           onSelectLoc={handleSelectLoc}
         />
@@ -975,6 +1049,13 @@ export default function HomeAndMapPanel({
             upcomingSignals={upcomingSignals}
             sosState={sosState}
             onSos={(reason) => onTriggerSOS(reason, true)}
+            medical={medical}
+            onStartMedical={onStartMedical}
+            onGoToHospital={onGoToHospital}
+            onEndMedical={onEndMedical}
+            vip={vip}
+            onStartVip={onStartVip}
+            onEndVip={onEndVip}
             chatUnread={chatUnread}
             onOpenChat={onOpenChat}
             onOpenV2V={() => {
@@ -1000,6 +1081,7 @@ export default function HomeAndMapPanel({
             onSearch={() => setPlannerOpen(true)}
             onExit={endNavigation}
             onFinish={endNavigation}
+            hospitalTrip={atHospitalTrip}
             onReport={reportHazardHere}
             gps={gpsMode ? { fix: gpsFix, error: gpsError, onRoute } : null}
           />
@@ -1183,11 +1265,11 @@ export default function HomeAndMapPanel({
                 </button>
               </div>
               <div className="cat-row">
-                {CATEGORIES.map((c) => (
+                {(medical ? CATEGORIES.filter((c) => c.id === 'hospital') : CATEGORIES).map((c) => (
                   <button
                     key={c.id}
                     type="button"
-                    className={`cat-chip${placeFilter.includes(c.id) ? ' active' : ''}`}
+                    className={`cat-chip${medical || placeFilter.includes(c.id) ? ' active' : ''}`}
                     onClick={() => searchCategory(c)}
                     aria-pressed={placeFilter.includes(c.id)}
                   >
@@ -1359,7 +1441,7 @@ export default function HomeAndMapPanel({
               </div>
             </div>
             <span className={`pill ${nextSignal.curColor}`} style={{ fontWeight: 800 }}>
-              {nextSignal.curColor.toUpperCase()} {nextSignal.curRem}s
+              {nextSignal.waveText || `${nextSignal.curColor.toUpperCase()} ${nextSignal.curRem}s`}
             </span>
           </div>
         ) : (
@@ -1420,17 +1502,26 @@ export default function HomeAndMapPanel({
                     <div style={{ minWidth: 0 }}>
                       <div className="list-title">{ps.name}</div>
                       <div className="muted">
-                        {formatDistanceDisplay(ps.aheadM)} ahead • ETA {ps.etaLabel}
+                        {formatDistanceDisplay(ps.aheadM)} ahead •{' '}
+                        {ps.waveKmh ? "hold this speed for green" : ps.waveText ? "short wait at this one" : `ETA ${ps.etaLabel}`}
                       </div>
                     </div>
                   </div>
                   <div style={{ textAlign: 'right', flexShrink: 0 }}>
-                    <div style={{ fontWeight: 700, fontSize: 13 }}>
-                      {ps.curColor.toUpperCase()} {ps.curRem}s
-                    </div>
-                    <span className={`pill ${ps.arrivalColor}`} style={{ marginTop: 3, fontSize: 11, padding: '2px 8px' }}>
-                      On arrival: {ps.arrivalColor}
-                    </span>
+                    {ps.waveText ? (
+                      <span className={`pill ${ps.curColor}`} style={{ fontSize: 11, padding: '2px 8px' }}>
+                        {ps.waveText}
+                      </span>
+                    ) : (
+                      <>
+                        <div style={{ fontWeight: 700, fontSize: 13 }}>
+                          {ps.curColor.toUpperCase()} {ps.curRem}s
+                        </div>
+                        <span className={`pill ${ps.arrivalColor}`} style={{ marginTop: 3, fontSize: 11, padding: '2px 8px' }}>
+                          On arrival: {ps.arrivalColor}
+                        </span>
+                      </>
+                    )}
                   </div>
                 </div>
               ))

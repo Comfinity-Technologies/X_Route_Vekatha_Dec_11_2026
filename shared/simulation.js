@@ -169,6 +169,153 @@ export function getSignalState(junction, nowMs = Date.now(), ambulancePriority =
   };
 }
 
+// --- Green wave: reach every signal while it is green ---
+// The signals keep their real timing; the driver is told when to ease off so each light
+// is already green on arrival, and never stops at red. A signal that can't be reached on
+// green even at a crawl is shown honestly as a short wait — never as a fake green.
+export const GREEN_WAVE_MIN_KMH = 15; // slower than this is a crawl; better to stop and wait
+const GREEN_SETTLE_SEC = 1; // not in green's very first second
+const GREEN_MARGIN_SEC = 3; // and with this much green still left
+
+/**
+ * Earliest time (seconds from now, at or after `fromSec`) a car can reach this signal
+ * with it green: a moment into the green and well before amber.
+ */
+export function nextGreenArrivalSec(junction, nowMs, fromSec, ambulancePriority = false) {
+  if (ambulancePriority) return fromSec;
+  const greenSec = junction.greenSec ?? 30;
+  const cycleSec = greenSec + (junction.amberSec ?? 5) + (junction.redSec ?? 25);
+  const settle = greenSec > GREEN_SETTLE_SEC + GREEN_MARGIN_SEC ? GREEN_SETTLE_SEC : 0;
+  const lastSec = greenSec > GREEN_SETTLE_SEC + GREEN_MARGIN_SEC ? greenSec - GREEN_MARGIN_SEC : greenSec;
+  // The same clock as getSignalState (whole seconds), so prediction and lights agree
+  const pos = ((Math.floor(nowMs / 1000 + fromSec) + (junction.offsetSec ?? 0)) % cycleSec + cycleSec) % cycleSec;
+  if (pos >= settle && pos < lastSec) return fromSec;
+  return fromSec + (pos < settle ? settle - pos : cycleSec - pos + settle);
+}
+
+/**
+ * The green wave for one signal `distanceM` ahead: the speed (no faster than `cruiseKmh`)
+ * that reaches it on green. { onGreen, easing, kmh, waitSec }
+ */
+export function greenWaveFor(junction, distanceM, cruiseKmh, nowMs = Date.now(), ambulancePriority = false) {
+  const cruise = Math.max(Number(cruiseKmh) || 0, GREEN_WAVE_MIN_KMH);
+  const tMin = Math.max(distanceM, 0) / (cruise / 3.6);
+  const t = nextGreenArrivalSec(junction, nowMs, tMin, ambulancePriority);
+  if (t <= tMin + 0.01) return { onGreen: true, easing: false, kmh: Math.round(cruise), waitSec: 0 };
+  const kmh = (distanceM / t) * 3.6;
+  if (kmh >= GREEN_WAVE_MIN_KMH) return { onGreen: true, easing: true, kmh: Math.floor(kmh), waitSec: 0 };
+  return { onGreen: false, easing: false, kmh: Math.round(cruise), waitSec: Math.ceil(t - tMin) };
+}
+
+/**
+ * Green wave for every signal still ahead, in order from where the car is: the speed to
+ * hold on the stretch before each one so it is green on arrival (each stretch starts when
+ * the previous signal is crossed). Real time, so it holds for real driving and for signal
+ * timings from the traffic authority alike.
+ * [{ junctionId, aheadM, kmh, onGreen, easing, waitSec }]
+ */
+export function greenWaveAhead(junctions, posM, direction, cruiseKmh, nowMs = Date.now(), ambulancePriority = false, limit = 40) {
+  const cruise = Math.max(Number(cruiseKmh) || 0, GREEN_WAVE_MIN_KMH);
+  const ahead = (junctions || [])
+    .map((j) => ({ j, aheadM: direction >= 0 ? j.distanceM - posM : posM - j.distanceM }))
+    .filter((x) => x.aheadM > 0)
+    .sort((a, b) => a.aheadM - b.aheadM)
+    .slice(0, limit);
+  let tPrev = 0;
+  let dPrev = 0;
+  return ahead.map(({ j, aheadM }) => {
+    const legM = aheadM - dPrev;
+    const tMin = tPrev + legM / (cruise / 3.6);
+    const t = nextGreenArrivalSec(j, nowMs, tMin, ambulancePriority);
+    const legKmh = (legM / Math.max(t - tPrev, 0.1)) * 3.6;
+    const easing = t > tMin + 0.01;
+    const onGreen = !easing || legKmh >= GREEN_WAVE_MIN_KMH;
+    tPrev = t; // a stop at red sets off again as it turns green
+    dPrev = aheadM;
+    return {
+      junctionId: j.id,
+      aheadM: Math.round(aheadM),
+      kmh: onGreen ? (easing ? Math.floor(legKmh) : Math.round(cruise)) : Math.round(cruise),
+      onGreen,
+      easing: easing && onGreen,
+      waitSec: onGreen ? 0 : Math.ceil(t - tMin),
+    };
+  });
+}
+
+/** How far ahead (seconds of driving) a signal's green is planned for: one light cycle and a bit. */
+function greenWavePlanHorizonSec(junction) {
+  return (junction.greenSec ?? 30) + (junction.amberSec ?? 5) + (junction.redSec ?? 25) + 15;
+}
+
+/**
+ * Every speed (whole km/h, GREEN_WAVE_MIN_KMH to `maxKmh`) that reaches `junction` while it
+ * is green, as bands [[lo, hi], …]. `arriveSec(kmh)` is how long the car takes to get there
+ * at that speed: real driving, or the demo's own pace.
+ */
+export function greenSpeedBands(junction, nowMs, maxKmh, arriveSec) {
+  const bands = [];
+  const horizonSec = greenWavePlanHorizonSec(junction);
+  for (let kmh = GREEN_WAVE_MIN_KMH; kmh <= maxKmh; kmh++) {
+    const t = arriveSec(kmh);
+    // Further off than that, nothing to plan yet: the light will have cycled by then
+    if (t <= horizonSec && nextGreenArrivalSec(junction, nowMs, t) > t + 0.01) continue;
+    const last = bands[bands.length - 1];
+    if (last && last[1] === kmh - 1) last[1] = kmh;
+    else bands.push([kmh, kmh]);
+  }
+  return bands;
+}
+
+export const SPEED_ADVISORY_TOLERANCE_KMH = 5;
+
+function inSpeedBands(bands, kmh) {
+  return bands.some(([lo, hi]) => kmh >= lo && kmh <= hi);
+}
+
+// Each band pulled in by the tolerance, so a driver within it of the advised speed still
+// makes the green (a narrow band shrinks to its middle)
+function insetSpeedBands(bands) {
+  const tol = SPEED_ADVISORY_TOLERANCE_KMH;
+  return bands.map(([lo, hi]) => (hi - lo >= 2 * tol ? [lo + tol, hi - tol] : [Math.round((lo + hi) / 2), Math.round((lo + hi) / 2)]));
+}
+
+function nearestInSpeedBands(bands, kmh) {
+  let best = bands[0][0];
+  for (const [lo, hi] of bands) {
+    const k = clamp(kmh, lo, hi);
+    if (Math.abs(k - kmh) < Math.abs(best - kmh)) best = k;
+  }
+  return best;
+}
+
+/**
+ * Green-light speed advisory: the speed to hold so the signal ahead is green on arrival,
+ * carried on to the signals after it. While the driver's own speed makes the green, that is
+ * the speed to hold. Once it misses, the last good speed stays the advice (or the nearest
+ * one that works), and more than the tolerance off it says slow down or speed up.
+ * `prevTargetKmh` is the speed advised a moment ago. { targetKmh, action: 'keep' | 'slow' | 'faster' } or null
+ */
+export function speedAdvisory(bands, speedKmh, prevTargetKmh = null) {
+  if (!bands?.length || !(speedKmh > 0)) return null;
+  const speed = Math.round(speedKmh);
+  if (inSpeedBands(bands, speed)) return { targetKmh: speed, action: 'keep' };
+  const target =
+    prevTargetKmh != null && inSpeedBands(bands, prevTargetKmh)
+      ? prevTargetKmh
+      : nearestInSpeedBands(insetSpeedBands(bands), prevTargetKmh ?? speed);
+  const diff = speed - target;
+  const action = diff > SPEED_ADVISORY_TOLERANCE_KMH ? 'slow' : diff < -SPEED_ADVISORY_TOLERANCE_KMH ? 'faster' : 'keep';
+  return { targetKmh: target, action };
+}
+
+function greenWaveAdvice(wave) {
+  if (!wave.onGreen) return `Can't make this green — stop, green in about ${wave.waitSec} s`;
+  return wave.easing
+    ? `Green wave: ease to ${wave.kmh} km/h — green on arrival`
+    : `Green wave: keep ${wave.kmh} km/h — green on arrival`;
+}
+
 /**
  * Computes upcoming junction alert (~200 m ahead) and dynamic green-wave speed advice.
  */
@@ -228,8 +375,46 @@ export function getUpcomingSignalAdvice(
 
   let speedAdvice = null;
   let adviceLevel = 'green';
+  let greenWave = null;
+  let greenWaveList = null;
+  let greenBands = null;
 
-  if (signal.priorityOverride) {
+  if (adminControls?.greenWave !== false && !signal.priorityOverride) {
+    // The demo drive plans its own (it is what moves the car); real driving is advised here,
+    // never faster than the driver is going now
+    const limitKmh = Math.min(VEHICLE_TYPES[vehicle.vehicleType]?.speedLimitKmh || 60, pos.speedLimitKmh || 60);
+    greenWave =
+      vehicle.greenWave?.junctionId === nearest.id
+        ? vehicle.greenWave
+        : vehicle.waitingAtSignal === nearest.id
+          ? { onGreen: false, easing: false, kmh: 0, waitSec: signal.secondsToNextGreen }
+          : {
+              junctionId: nearest.id,
+              ...greenWaveFor(nearest, distanceAheadM, vehicle.speedKmh > 0 ? Math.min(vehicle.speedKmh, limitKmh) : limitKmh, nowMs),
+            };
+    // Every signal after this one too: distance and the speed to hold for green there
+    const holdKmh = Math.min(
+      vehicle.greenWaveCruise ?? (vehicle.speedKmh > 0 ? vehicle.speedKmh : activeRoute?.cruiseSpeedKmh || 50),
+      limitKmh
+    );
+    greenWaveList = greenWaveAhead(junctions, pos.distanceM, direction, holdKmh, nowMs);
+    if (greenWaveList[0]?.junctionId === nearest.id) greenWaveList[0] = { ...greenWaveList[0], ...greenWave, aheadM: distanceAheadM };
+    if (vehicle.waitingAtSignal === nearest.id || (vehicle.speedKmh === 0 && signal.color !== 'green')) {
+      greenWave = { ...greenWave, onGreen: false, easing: false, waitSec: signal.secondsToNextGreen };
+      speedAdvice = `Stopped at the signal — green in ${signal.secondsToNextGreen} s`;
+      adviceLevel = 'amber';
+    } else {
+      speedAdvice = greenWaveAdvice(greenWave);
+      adviceLevel = greenWave.onGreen ? 'green' : 'amber';
+      // The speeds that make this green, for the hold-your-speed advisory. The demo drive
+      // works them out at its own pace; real driving at real speed. Never over the limit.
+      const raw =
+        vehicle.greenBands?.junctionId === nearest.id
+          ? vehicle.greenBands.bands
+          : greenSpeedBands(nearest, nowMs, limitKmh, (kmh) => distanceAheadM / (kmh / 3.6));
+      greenBands = raw.map(([lo, hi]) => [lo, Math.min(hi, limitKmh)]).filter(([lo, hi]) => lo <= hi);
+    }
+  } else if (signal.priorityOverride) {
     speedAdvice = 'Ambulance priority corridor active — clear left lane.';
     adviceLevel = 'amber';
   } else if (vehicle.speedKmh === 0) {
@@ -260,6 +445,9 @@ export function getUpcomingSignalAdvice(
     alertBanner,
     speedAdvice,
     adviceLevel,
+    greenWave,
+    greenBands,
+    greenWaveAhead: greenWaveList,
     signal,
   };
 }
@@ -472,7 +660,7 @@ export function createInitialSimulationState() {
         from: 'IBOX-02 (Cargo Hauler)',
         to: 'IBOX-01 (Vegatha Primary)',
         level: 'amber',
-        message: 'Heavy load advisory ahead near Ejipura Cross (106% load).',
+        message: 'Heavy load advisory ahead near Ayurveda College Jn (106% load).',
         timestamp: '10:21:10',
       },
       {
@@ -597,6 +785,60 @@ export function applyRealSignals(route, found) {
 const ESTIMATED_SIGNAL_GAP_M = 30000; // one estimated signal per town, roughly
 const SIGNAL_STOP_GAP_M = 12; // vehicles wait this far before the junction stop line
 
+// Long-highway Auto pace moves in bands by distance to the next signal (metres, fastest first)
+const AUTO_BANDS_M = [10000, 2000, 1050, 250];
+
+/** How fast the simulation moves a car (metres per real second) at `speedKmh`, `aheadM` before a signal. */
+function simMetersPerSec(speedKmh, aheadM, pace, routeLenM) {
+  const base = speedKmh / 3.6;
+  if (pace === '1x') return base;
+  if (pace === '10x') return base * 10;
+  if (pace === '50x') return base * 50;
+  // Short urban corridor (real road ~5.6 km): smooth ~2.5x pace so 900m -> 800m -> 200m glides cleanly
+  if (routeLenM <= 10000) return base * 2.5;
+  // Long highway Auto-Approach: fast km cruise, smooth 100m/50m steps near junctions
+  const speedFactor = clamp(speedKmh / 55, 0.4, 1.5);
+  if (aheadM > 10000) return 1000 * speedFactor; // ~1 km per sec (58km -> 57km -> 56km...)
+  if (aheadM > 2000) return 500 * speedFactor; // 0.5 km/s
+  if (aheadM > 1050) return 200; // 1.8km -> 1.6km -> 1.4km -> 1.2km -> 1km
+  if (aheadM > 250) return 100; // 900m -> 800m -> 700m -> ... -> 300m
+  return 50; // 200m -> 150m -> 100m -> 50m -> Passed
+}
+
+/** Real seconds the simulation takes to bring a car from `aheadM` to the stop line. */
+function simSecondsToStopLine(aheadM, speedKmh, pace, routeLenM) {
+  let d = aheadM;
+  let sec = 0;
+  while (d > SIGNAL_STOP_GAP_M + 0.01) {
+    const boundary = Math.max(SIGNAL_STOP_GAP_M, ...AUTO_BANDS_M.filter((b) => b < d), 0);
+    sec += (d - boundary) / simMetersPerSec(speedKmh, d, pace, routeLenM);
+    d = boundary;
+  }
+  return sec;
+}
+
+/**
+ * Green wave for the demo drive: how much to ease off so the signal ahead is green on
+ * arrival. { factor (1 = no change), wave } — factor 1 with wave.onGreen false means the
+ * green can't be reached even at a crawl, so the car stops at the red as usual.
+ */
+function greenWaveEase(junction, aheadM, cruiseKmh, pace, routeLenM, nowMs) {
+  const nominalSec = simSecondsToStopLine(aheadM, cruiseKmh, pace, routeLenM);
+  const base = { junctionId: junction.id, kmh: Math.round(cruiseKmh), waitSec: 0 };
+  // Far off: nothing to plan yet, the light will have cycled by then
+  if (nominalSec > greenWavePlanHorizonSec(junction)) return { factor: 1, wave: { ...base, onGreen: true, easing: false } };
+  const t = nextGreenArrivalSec(junction, nowMs, nominalSec);
+  if (t <= nominalSec + 0.01) return { factor: 1, wave: { ...base, onGreen: true, easing: false } };
+  const factor = nominalSec / t;
+  // At real speed a crawl below 15 km/h isn't worth it; the sped-up demo paces squeeze
+  // time, so their shown speed isn't physical and the car may ease further to make the green
+  const realTime = pace === '1x' || (pace !== '10x' && pace !== '50x' && routeLenM <= 10000);
+  if (realTime ? cruiseKmh * factor >= GREEN_WAVE_MIN_KMH : factor >= 0.08) {
+    return { factor, wave: { ...base, onGreen: true, easing: true, kmh: Math.max(GREEN_WAVE_MIN_KMH, Math.floor(cruiseKmh * factor)) } };
+  }
+  return { factor: 1, wave: { ...base, onGreen: false, easing: false, waitSec: Math.ceil(t - nominalSec) } };
+}
+
 function resumeFromSignal(v) {
   if (!(v.speedKmh > 0)) v.speedKmh = v.cruiseKmh || 30;
   delete v.waitingAtSignal;
@@ -613,6 +855,7 @@ export function advanceSimulationTick(state, deltaSec = 1) {
 
   const nowMs = Date.now();
   const ambulancePriority = Boolean(state.adminControls?.ambulancePriorityMode);
+  const greenWaveOn = state.adminControls?.greenWave !== false;
 
   for (const v of state.fleet) {
     // A car on real GPS is moved by its phone's position fixes, not by the simulation
@@ -647,37 +890,46 @@ export function advanceSimulationTick(state, deltaSec = 1) {
       }
     }
 
-    if (v.speedKmh <= 0) continue;
+    if (v.speedKmh <= 0) {
+      delete v.greenWaveCruise;
+      continue;
+    }
 
-    const baseMetersPerSec = v.speedKmh / 3.6;
-    let metersPerSec = baseMetersPerSec;
-
-    if (pace === '1x') {
-      metersPerSec = baseMetersPerSec;
-    } else if (pace === '10x') {
-      metersPerSec = baseMetersPerSec * 10;
-    } else if (pace === '50x') {
-      metersPerSec = baseMetersPerSec * 50;
-    } else if (routeLenM <= 10000) {
-      // Short urban corridor (real road ~5.6 km): smooth ~2.5x pace so 900m -> 800m -> 200m glides cleanly
-      metersPerSec = baseMetersPerSec * 2.5;
-    } else {
-      // Long highway Auto-Approach: fast km cruise, smooth 100m/50m steps near junctions
-      const speedFactor = clamp(v.speedKmh / 55, 0.4, 1.5);
-      if (nearestAheadM > 10000) {
-        metersPerSec = 1000 * speedFactor; // ~1 km per sec (58km -> 57km -> 56km...)
-      } else if (nearestAheadM > 2000) {
-        metersPerSec = 500 * speedFactor; // 0.5 km/s
-      } else if (nearestAheadM > 1050) {
-        metersPerSec = 200; // 1.8km -> 1.6km -> 1.4km -> 1.2km -> 1km
-      } else if (nearestAheadM > 250) {
-        metersPerSec = 100; // 900m -> 800m -> 700m -> ... -> 300m
+    // While easing off for a green wave, the driver's own speed is kept aside
+    const cruiseKmh = v.greenWaveCruise ?? v.speedKmh;
+    let ease = 1;
+    // A speed the driver picked mid-drive is held up to the next signal, not eased for the
+    // green wave: the advisory tells them the speed that makes it green instead
+    if (v.manualSpeed) {
+      const at = nearestJunction?.id || 'none';
+      if (v.manualSpeed === true) v.manualSpeed = at;
+      else if (v.manualSpeed !== at) delete v.manualSpeed;
+    }
+    if (v.isPrimary && greenWaveOn && !v.isEmergency) {
+      if (nearestJunction && !ambulancePriority) {
+        const { factor, wave } = greenWaveEase(nearestJunction, nearestAheadM, cruiseKmh, pace, routeLenM, nowMs);
+        ease = v.manualSpeed ? 1 : factor;
+        v.greenWave = wave;
+        v.greenBands = {
+          junctionId: nearestJunction.id,
+          bands: greenSpeedBands(nearestJunction, nowMs, 120, (kmh) =>
+            simSecondsToStopLine(nearestAheadM, kmh, pace, routeLenM)
+          ),
+        };
       } else {
-        metersPerSec = 50; // 200m -> 150m -> 100m -> 50m -> Passed
+        delete v.greenWave;
+        delete v.greenBands;
+      }
+      if (ease < 1) {
+        v.greenWaveCruise = cruiseKmh;
+        v.speedKmh = v.greenWave.kmh;
+      } else if (v.greenWaveCruise != null) {
+        v.speedKmh = v.greenWaveCruise; // signal made: back up to the driver's speed
+        delete v.greenWaveCruise;
       }
     }
 
-    let metersMoved = metersPerSec * dt;
+    let metersMoved = simMetersPerSec(cruiseKmh, nearestAheadM, pace, routeLenM) * ease * dt;
 
     // Stop at the stop line if the junction ahead is red or amber (ambulances run through)
     if (
@@ -690,7 +942,8 @@ export function advanceSimulationTick(state, deltaSec = 1) {
       if (sig.color !== 'green') {
         metersMoved = Math.max(0, nearestAheadM - SIGNAL_STOP_GAP_M);
         v.waitingAtSignal = nearestJunction.id;
-        v.cruiseKmh = v.speedKmh;
+        v.cruiseKmh = cruiseKmh; // the driver's speed, not a green-wave ease-off
+        delete v.greenWaveCruise;
         v.speedKmh = 0;
         if (!v.isPrimary) v.v2vStatus = `Waiting at ${nearestJunction.name} (${sig.color})`;
       }
@@ -706,6 +959,8 @@ export function advanceSimulationTick(state, deltaSec = 1) {
       nextP = v.direction >= 0 ? 1 : 0;
       v.speedKmh = 0;
       v.liveLocation = false;
+      delete v.greenWave;
+      delete v.greenWaveCruise;
       delete v.waitingAtSignal;
       delete v.cruiseKmh;
     } else if (nextP >= 0.995) {
@@ -1236,7 +1491,8 @@ export function computePreTravelPlan(
   routeDef,
   cruiseSpeedKmh = 50,
   nowMs = Date.now(),
-  ambulancePriority = false
+  ambulancePriority = false,
+  { greenWave = true } = {}
 ) {
   const mode = routeDef.travelMode;
   const plannedKmh = modeCruiseKmh(mode, cruiseSpeedKmh);
@@ -1283,22 +1539,73 @@ export function computePreTravelPlan(
     return Math.round(sec);
   }
 
+  // Green wave: signal by signal, the speed that reaches each one on green (no faster than
+  // the cruise there); a stop only where even a crawl can't make it. Starting a few seconds
+  // later can line up more greens, so the best start within one signal cycle is suggested.
+  const junctions = [...(routeDef.junctions || [])].sort((a, b) => a.distanceM - b.distanceM);
+  function rideGreenWave(startDelaySec) {
+    let tPrev = startDelaySec;
+    let dPrev = 0;
+    let etaPrev = 0;
+    let greens = 0;
+    const legs = junctions.map((j) => {
+      const etaAtCruise = cumulativeEtaSec(j.distanceM);
+      const tMin = tPrev + (etaAtCruise - etaPrev);
+      const t = nextGreenArrivalSec(j, nowMs, tMin, ambulancePriority);
+      const segKmh = ((j.distanceM - dPrev) / Math.max(t - tPrev, 0.1)) * 3.6;
+      const onGreen = t <= tMin + 0.01 || segKmh >= GREEN_WAVE_MIN_KMH;
+      const leg = {
+        onGreen,
+        arriveSec: t,
+        waitSec: onGreen ? 0 : Math.ceil(t - tMin),
+        // Eased only where the cruise would meet red; never faster than the cruise
+        speedKmh: t <= tMin + 0.01 || !onGreen ? null : Math.floor(segKmh),
+      };
+      if (onGreen) greens += 1;
+      tPrev = t; // a stop at red sets off again once it turns green
+      dPrev = j.distanceM;
+      etaPrev = etaAtCruise;
+      return leg;
+    });
+    return { legs, greens, startDelaySec };
+  }
+
+  let wave = rideGreenWave(0);
+  if (greenWave && !ambulancePriority && wave.greens < junctions.length) {
+    const longestCycle = Math.max(...junctions.map((j) => (j.greenSec ?? 30) + (j.amberSec ?? 5) + (j.redSec ?? 25)));
+    for (let delay = 5; delay < longestCycle; delay += 5) {
+      const later = rideGreenWave(delay);
+      if (later.greens > wave.greens) wave = later;
+      if (wave.greens === junctions.length) break;
+    }
+  }
+
   let greenWaveCount = 0;
-  const preTravelSignals = (routeDef.junctions || []).map((j) => {
+  const preTravelSignals = junctions.map((j, idx) => {
     const live = getSignalState(j, nowMs, ambulancePriority);
     const traffic = j.traffic || 'clear';
     const effectiveKmh = modeSpeedKmh(mode, plannedKmh, traffic);
     const etaFromStartSec = cumulativeEtaSec(j.distanceM);
     const arrivalSig = getSignalState(j, nowMs + etaFromStartSec * 1000, ambulancePriority);
 
-    if (arrivalSig.color === 'green') greenWaveCount += 1;
-
     let recommendedSpeedKmh = Math.round(effectiveKmh);
-    let preTravelAdvice = `Cruise ~${recommendedSpeedKmh} km/h — expected GREEN on arrival`;
-    if (arrivalSig.color !== 'green' && !ambulancePriority) {
+    let arrivalColor = arrivalSig.color;
+    let preTravelAdvice = `Cruise ~${recommendedSpeedKmh} km/h — expected ${arrivalColor.toUpperCase()} on arrival`;
+    let waitSec = 0;
+    if (greenWave) {
+      const leg = wave.legs[idx];
+      // Never a fake green: a signal the wave can't reach on green is a short wait
+      arrivalColor = leg.onGreen ? 'green' : 'wait';
+      waitSec = leg.waitSec;
+      if (leg.speedKmh) recommendedSpeedKmh = leg.speedKmh;
+      preTravelAdvice = leg.onGreen
+        ? `${leg.speedKmh ? 'Ease to' : 'Cruise'} ~${recommendedSpeedKmh} km/h — green on arrival`
+        : `Short wait (~${waitSec} s) — no speed reaches this one on green`;
+    } else if (arrivalColor !== 'green' && !ambulancePriority) {
       recommendedSpeedKmh = clamp(recommendedSpeedKmh - 8, 22, 65);
-      preTravelAdvice = `Expected ${arrivalSig.color.toUpperCase()} on arrival — target ~${recommendedSpeedKmh} km/h to catch next green`;
+      preTravelAdvice = `Expected ${arrivalColor.toUpperCase()} on arrival — target ~${recommendedSpeedKmh} km/h to catch next green`;
     }
+    if (arrivalColor === 'green') greenWaveCount += 1;
 
     return {
       junctionId: j.id,
@@ -1313,8 +1620,9 @@ export function computePreTravelPlan(
       currentRemainingSec: live.remainingSec,
       etaFromStartSec,
       etaLabel: formatDurationSec(etaFromStartSec),
-      arrivalColor: arrivalSig.color,
+      arrivalColor,
       arrivalRemainingSec: arrivalSig.remainingSec,
+      waitSec,
       recommendedSpeedKmh,
       preTravelAdvice,
     };
@@ -1331,5 +1639,8 @@ export function computePreTravelPlan(
     preTravelSignals,
     greenWaveCount,
     totalSignals: preTravelSignals.length,
+    greenWave: Boolean(greenWave),
+    // Set off this many seconds from now for the most greens (0: right away is best)
+    greenWaveStartDelaySec: greenWave ? wave.startDelaySec : 0,
   };
 }

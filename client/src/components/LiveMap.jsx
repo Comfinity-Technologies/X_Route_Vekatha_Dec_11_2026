@@ -163,6 +163,15 @@ const HAZARD_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden=
   <path d="M12 10v4.5M12 17.2v.3" stroke="#202124" stroke-width="2.4" stroke-linecap="round"/>
 </svg>`;
 
+// White hospital cross, for cars rushing a patient to hospital
+const CROSS_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+  <path d="M9 3h6v6h6v6h-6v6H9v-6H3V9h6z" fill="#fff"/>
+</svg>`;
+// On your own car while your medical emergency is on
+const MEDICAL_BADGE = `<span class="gm-medical-badge">${CROSS_SVG}</span>`;
+// On your own car while your VIP movement is on
+const VIP_BADGE = '<span class="gm-medical-badge gm-vip-badge">VIP</span>';
+
 /**
  * The full-screen street / satellite map of the home screen, Google Maps style:
  * blue route over the road, the car gliding along it, and the turning, tilted
@@ -177,7 +186,12 @@ export default function LiveMap({
   signals = [],
   nextSignalId = null,
   hazardAlerts = [],
-  emergencies = [], // live SOS pins: yours and other drivers'
+  emergencies = [], // live SOS pins (yours and other drivers') and medical cars (kind: 'medical')
+  medicalMode = false, // this car is rushing a patient to hospital: a hospital badge rides on it
+  vipMode = false, // this car is on a VIP movement: a purple badge rides on it
+  hospitals = [], // during a medical emergency: the nearest hospitals, pinned to tap and go
+  headingToHospital = null, // name of the hospital being driven to
+  onHospitalGo, // (hospitalId) from a hospital pin's popup; resolves to { ok, message }
   hideRoute = false, // no trip planned yet: show the map without a route
   mapMode,
   onMapMode,
@@ -209,7 +223,7 @@ export default function LiveMap({
   const [tilted, setTilted] = useState(false);
   const [focusedId, setFocusedId] = useState(null); // signal just shown: highlighted with its name
 
-  const markersRef = useRef({ vehicles: new Map(), signals: new Map(), hazards: new Map(), sos: new Map(), ends: [], eta: null });
+  const markersRef = useRef({ vehicles: new Map(), signals: new Map(), hazards: new Map(), sos: new Map(), hospitals: new Map(), ends: [], eta: null });
   const animRef = useRef(new Map()); // vehicle id → { from, to, start, dir, fromLatLng, toLatLng, shown }
   const headingRef = useRef(0);
   const cameraBusyUntilRef = useRef(0);
@@ -220,7 +234,7 @@ export default function LiveMap({
   const roadGeom = road?.key === routeKey ? road.geom : null;
   // The animation loop reads the latest props through this, not through stale closures
   const liveRef = useRef({});
-  liveRef.current = { follow, navMode, headingUp, roadGeom, fitBottomPx, routeLenM, onPlaceDirections, onMapClick };
+  liveRef.current = { follow, navMode, headingUp, roadGeom, fitBottomPx, routeLenM, onPlaceDirections, onMapClick, onHospitalGo };
   const gpsKey = gpsPosition ? gpsPosition.join(',') : '';
 
   // ---------------- Map setup ----------------
@@ -337,7 +351,7 @@ export default function LiveMap({
       window.removeEventListener('mouseup', touchUp);
       map.remove();
       mapRef.current = null;
-      markersRef.current = { vehicles: new Map(), signals: new Map(), hazards: new Map(), sos: new Map(), ends: [], eta: null };
+      markersRef.current = { vehicles: new Map(), signals: new Map(), hazards: new Map(), sos: new Map(), hospitals: new Map(), ends: [], eta: null };
       animRef.current = new Map();
     };
   }, []);
@@ -642,6 +656,14 @@ export default function LiveMap({
         refs.vehicles.set(v.id, entry);
       }
       entry.el.title = `${v.callsign || v.id} • ${v.waitingAtSignal ? 'stopped' : `${v.speedKmh} km/h`}`;
+      if (v.isPrimary) {
+        const badge = entry.el.querySelector('.gm-medical-badge:not(.gm-vip-badge)');
+        if (medicalMode && !badge) entry.el.insertAdjacentHTML('beforeend', MEDICAL_BADGE);
+        if (!medicalMode && badge) badge.remove();
+        const vipBadge = entry.el.querySelector('.gm-vip-badge');
+        if (vipMode && !vipBadge) entry.el.insertAdjacentHTML('beforeend', VIP_BADGE);
+        if (!vipMode && vipBadge) vipBadge.remove();
+      }
 
       const prev = anim.get(v.id);
       let from = v.progress;
@@ -679,7 +701,7 @@ export default function LiveMap({
         anim.delete(id);
       }
     }
-  }, [ready, vehicles, roadGeom, navMode, gpsKey]);
+  }, [ready, vehicles, roadGeom, navMode, gpsKey, medicalMode, vipMode]);
 
   // 60 fps: move cars smoothly along the road and keep the camera on yours
   useEffect(() => {
@@ -743,7 +765,10 @@ export default function LiveMap({
       live.add(s.junctionId);
       const isNext = s.junctionId === nextSignalId;
       const focused = s.junctionId === focusedId;
-      const html = `<span class="gm-lamp"></span>${isNext || focused ? `<span class="gm-sig-t">${s.remainingSec}s</span>` : ''}${
+      // Green wave: each labelled signal shows its distance and speed ("1.2 km · 42 km/h");
+      // otherwise the next one shows its countdown
+      const tag = s.label !== undefined ? s.label : isNext || focused ? `${s.remainingSec}s` : '';
+      const html = `<span class="gm-lamp"></span>${tag ? `<span class="gm-sig-t">${escapeHtml(tag)}</span>` : ''}${
         focused ? `<span class="gm-sig-name">${escapeHtml(s.name)}</span>` : ''
       }`;
       let entry = store.get(s.junctionId);
@@ -762,7 +787,7 @@ export default function LiveMap({
         entry.el.innerHTML = html;
         entry.html = html;
       }
-      entry.el.title = `${s.name}: ${s.color} for ${s.remainingSec}s`;
+      entry.el.title = s.label !== undefined ? `${s.name}: ${s.label || "passed"}` : `${s.name}: ${s.color} for ${s.remainingSec}s`;
     });
     for (const [id, entry] of store) {
       if (!live.has(id)) {
@@ -818,7 +843,75 @@ export default function LiveMap({
     }
   }, [ready, hazardAlerts]);
 
-  // Other drivers who pressed SOS: a pulsing red pin; tap it for who, why and how far
+  // Medical emergency on: the nearest hospitals as red pins; tap one, then Go to drive there
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map) return;
+    const store = markersRef.current.hospitals;
+    const live = new Set();
+    hospitals.forEach((h, i) => {
+      if (!h.latLng) return;
+      live.add(h.id);
+      const current = headingToHospital === h.name;
+      let entry = store.get(h.id);
+      if (!entry) {
+        const el = document.createElement('div');
+        el.className = 'gm-hospital';
+        el.innerHTML = `<span class="gm-hospital-pin">${CROSS_SVG}</span>`;
+        const box = document.createElement('div');
+        box.className = 'gm-place-popup';
+        const title = document.createElement('div');
+        title.className = 'gm-place-name';
+        const sub = document.createElement('div');
+        sub.className = 'gm-place-kind';
+        const go = document.createElement('button');
+        go.type = 'button';
+        go.className = 'gm-place-go gm-hospital-go';
+        const note = document.createElement('div');
+        note.className = 'gm-hospital-note';
+        box.append(title, sub, go, note);
+        const popup = new maplibregl.Popup({ offset: 18, closeButton: true, maxWidth: '240px' }).setDOMContent(box);
+        const marker = new maplibregl.Marker({ element: el, anchor: 'bottom' }).setLngLat(ll(h.latLng)).setPopup(popup).addTo(map);
+        entry = { el, marker, popup, title, sub, go, note };
+        go.onclick = async () => {
+          go.disabled = true;
+          go.textContent = 'Planning route…';
+          note.textContent = '';
+          try {
+            const res = await liveRef.current.onHospitalGo?.(entry.id);
+            if (res?.ok === false) note.textContent = res.message || 'Could not plan a route there.';
+            else popup.remove();
+          } catch {
+            note.textContent = 'Going there needs the live server connection.';
+          } finally {
+            go.disabled = false;
+            go.textContent = entry.goLabel;
+          }
+        };
+        store.set(h.id, entry);
+      }
+      entry.id = h.id;
+      // Map data: plain text, never HTML
+      entry.title.textContent = h.name;
+      const tag = current ? ' • driving here' : i === 0 && !headingToHospital ? ' • nearest' : '';
+      entry.sub.textContent = `${h.distanceKm} km away${h.area ? ` • ${h.area}` : ''}${tag}`;
+      entry.goLabel = 'Go — fastest route';
+      if (!entry.go.disabled) entry.go.textContent = entry.goLabel; // not mid-request (polls run every 500 ms)
+      entry.go.hidden = current;
+      entry.el.classList.toggle('current', current);
+      entry.el.classList.toggle('nearest', i === 0);
+      entry.el.title = h.name;
+    });
+    for (const [id, entry] of store) {
+      if (!live.has(id)) {
+        entry.marker.remove();
+        store.delete(id);
+      }
+    }
+  }, [ready, hospitals, headingToHospital]);
+
+  // Other drivers who pressed SOS: a pulsing red pin; tap it for who, why and how far.
+  // Cars rushing a patient to hospital: a pulsing hospital cross that moves with them.
   useEffect(() => {
     const map = mapRef.current;
     if (!ready || !map) return;
@@ -828,12 +921,14 @@ export default function LiveMap({
       if (!e.latLng) return;
       live.add(e.id);
       const away = e.distanceKm != null ? ` • ${formatAway(e.distanceKm)}` : '';
+      const medical = e.kind === 'medical';
+      const vip = e.kind === 'vip';
       let entry = store.get(e.id);
       if (!entry) {
         const holder = document.createElement('div');
         const el = document.createElement('div');
-        el.className = 'gm-sos';
-        el.innerHTML = '<span class="gm-sos-ring"></span><span class="gm-sos-dot">SOS</span>';
+        el.className = medical ? 'gm-sos gm-medical' : vip ? 'gm-sos gm-vip' : 'gm-sos';
+        el.innerHTML = `<span class="gm-sos-ring"></span><span class="gm-sos-dot">${medical ? CROSS_SVG : vip ? 'VIP' : 'SOS'}</span>`;
         holder.appendChild(el);
         const popupText = document.createElement('div');
         popupText.className = 'gm-sos-popup';
@@ -848,9 +943,13 @@ export default function LiveMap({
         entry.marker.setLngLat(ll(e.latLng));
       }
       // Driver-supplied text: set as plain text, never HTML
-      const lines = e.mine
-        ? ['Your SOS — drivers nearby can see this', `“${e.reason}”`]
-        : [`SOS: ${e.from} needs help${away}`, `“${e.reason}”`];
+      const lines = vip
+        ? [`VIP movement${away}`, `An important person is travelling with ${e.from}`, 'Expect the road to be cleared']
+        : medical
+        ? [`Medical emergency${away}`, `${e.from} is taking a patient to ${e.hospital || 'hospital'}`, 'Please give way']
+        : e.mine
+          ? ['Your SOS — drivers nearby can see this', `“${e.reason}”`]
+          : [`SOS: ${e.from} needs help${away}`, `“${e.reason}”`];
       if (e.responding) lines.push('You are on the way');
       const text = lines.join('\n');
       if (entry.popupText.textContent !== text) entry.popupText.textContent = text;

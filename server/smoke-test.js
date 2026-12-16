@@ -6,6 +6,13 @@ import {
   createDefaultActiveRoute,
   isKnownPlace,
   modeTripSec,
+  advanceSimulationTick,
+  computePreTravelPlan,
+  createInitialSimulationState,
+  getSignalState,
+  greenSpeedBands,
+  nextGreenArrivalSec,
+  speedAdvisory,
 } from '../shared/simulation.js';
 import { createApp } from './index.js';
 
@@ -24,6 +31,70 @@ process.env.DRIVERS_FILE = 'off'; // don't touch the real driver accounts file
   const kmSignal = route.junctions.find((j) => /KM \d/.test(j.name));
   assert.ok(kmSignal.name.includes(`KM ${Math.round(kmSignal.distanceM / 1000)}`));
   assert.equal(applyRoadDistance(route, 99000), false); // applied only once
+}
+
+// Hold-your-speed advisory: keep the advised speed; more than 5 km/h off it and missing the
+// green says slow down or speed up; the speeds it plans for arrive on green
+{
+  const junction = { id: 'S1', greenSec: 30, amberSec: 5, redSec: 25, offsetSec: 0 };
+  const now = Date.UTC(2026, 11, 12, 10, 0, 35); // red for 25 s
+  const aheadM = 600;
+  const bands = greenSpeedBands(junction, now, 60, (kmh) => aheadM / (kmh / 3.6));
+  for (const [lo, hi] of bands) {
+    for (const kmh of [lo, hi]) {
+      const sec = aheadM / (kmh / 3.6);
+      if (sec <= 75) assert.equal(getSignalState(junction, now + sec * 1000).color, 'green'); // planned within a cycle
+    }
+  }
+  const hold = speedAdvisory([[45, 60]], 55).targetKmh;
+  assert.equal(hold, 55);
+  assert.deepEqual(speedAdvisory([[45, 60]], 66, hold), { targetKmh: 55, action: 'slow' });
+  assert.deepEqual(speedAdvisory([[45, 60]], 44, hold), { targetKmh: 55, action: 'faster' });
+  assert.deepEqual(speedAdvisory([[45, 60]], 58, hold), { targetKmh: 58, action: 'keep' }); // 58 makes it too
+  assert.deepEqual(speedAdvisory([[45, 56]], 59, hold), { targetKmh: 55, action: 'keep' }); // within 5 km/h
+  assert.notEqual(speedAdvisory(bands, 40).action, 'keep'); // 40 arrives on red
+  assert.equal(speedAdvisory([], 50), null); // can't make this green at all: wait instead
+}
+
+// Green wave: the predicted arrival is green on the real signal clock; plans show only
+// green or a short wait; and the demo drive eases off rather than stopping at red
+{
+  const junction = { id: 'S1', greenSec: 30, amberSec: 5, redSec: 25, offsetSec: 7 };
+  const now = Date.UTC(2026, 11, 12, 10, 0, 0);
+  for (let from = 0; from < 120; from += 0.5) {
+    const t = nextGreenArrivalSec(junction, now, from);
+    assert.ok(t >= from && t < from + 61);
+    assert.equal(getSignalState(junction, now + t * 1000).color, 'green');
+  }
+
+  const realNow = Date.now;
+  let clock = now;
+  Date.now = () => clock;
+  try {
+    const route = buildRouteDefinition('Palakkad', 'Coimbatore');
+    const plan = computePreTravelPlan(route, 50, clock, false, { greenWave: true });
+    assert.equal(plan.greenWave, true);
+    assert.ok(plan.preTravelSignals.every((s) => s.arrivalColor === 'green' || s.arrivalColor === 'wait'));
+    const off = computePreTravelPlan(route, 50, clock, false, { greenWave: false });
+    assert.equal(off.greenWaveStartDelaySec, 0);
+
+    const state = createInitialSimulationState();
+    state.simPace = '1x';
+    state.activeRoute = route;
+    const car = state.fleet.find((v) => v.isPrimary);
+    state.fleet = [car];
+    Object.assign(car, { progress: 0, direction: 1, liveLocation: true, speedKmh: 50, locked: false, gpsMode: false });
+    let redStops = 0;
+    for (let i = 0; i < 20000 && car.liveLocation; i++) {
+      clock += 500;
+      advanceSimulationTick(state, 0.5);
+      if (car.waitingAtSignal) redStops++;
+    }
+    assert.equal(car.liveLocation, false); // arrived
+    assert.equal(redStops, 0); // never stopped at a red light
+  } finally {
+    Date.now = realNow;
+  }
 }
 
 // OpenStreetMap signals replace the estimated ones, in order, with assigned timings
@@ -378,6 +449,39 @@ const server = app.listen(0, async () => {
     await carA('/api/sos/resolve', {});
     assert.equal((await carC('/api/v2v')).emergencies.length, 0);
     assert.equal((await carB('/api/sos/respond', { emergencyId: seenByC[0].id })).status, 404);
+
+    // 10b. A medical emergency: the car keeps driving, and only cars within 30 km see it
+    await carC('/api/route/plan', { from: 'Chennai', to: 'Tambaram' });
+    const medical = await carA('/api/medical/start', { latLng: hazardSpot });
+    assert.equal(medical.ok, true);
+    assert.equal(medical.medical.active, true);
+    assert.deepEqual(medical.medical.hospitals, []); // looking hospitals up needs the internet
+    const nearMedical = (await carD('/api/v2v')).medicalCars;
+    assert.equal(nearMedical.length, 1);
+    assert.ok(nearMedical[0].distanceKm <= 30);
+    assert.ok((await carD('/api/v2v')).messages.some((m) => /give way/.test(m.message)));
+    assert.equal((await carC('/api/v2v')).medicalCars.length, 0); // Chennai is far away
+    assert.equal((await carA('/api/v2v')).medicalCars.length, 0); // not shown to the sender
+    assert.equal((await carA('/api/vehicles')).controls.ambulancePriorityMode, true); // green signals
+    assert.equal((await carA('/api/medical/hospital', { hospitalId: 'node/1' })).status, 404);
+    assert.equal((await carA('/api/sos')).medical.active, true);
+    await carA('/api/medical/end', {});
+    assert.equal((await carA('/api/sos')).medical.active, false);
+    assert.equal((await carD('/api/v2v')).medicalCars.length, 0);
+    assert.equal((await carA('/api/medical/hospital', { hospitalId: 'node/1' })).status, 409);
+
+    // 10c. VIP movement: a purple dot for cars within 30 km, until its driver turns it off
+    const vipOn = await carA('/api/vip/start', { latLng: hazardSpot });
+    assert.equal(vipOn.vip.active, true);
+    const nearVip = (await carD('/api/v2v')).vipCars;
+    assert.equal(nearVip.length, 1);
+    assert.ok((await carD('/api/v2v')).messages.some((m) => /VIP movement/.test(m.message)));
+    assert.equal((await carC('/api/v2v')).vipCars.length, 0); // Chennai is far away
+    assert.equal((await carA('/api/v2v')).vipCars.length, 0); // not shown to the sender
+    assert.equal((await carA('/api/sos')).vip.active, true);
+    await carA('/api/vip/end', {});
+    assert.equal((await carA('/api/sos')).vip.active, false);
+    assert.equal((await carD('/api/v2v')).vipCars.length, 0);
 
     // 11. Car or Bike: the chosen mode sets the vehicle, its cruise speed and the plan
     const bikeTrip = await carC('/api/route/plan', { from: 'Madurai', to: 'Trichy', cruiseSpeedKmh: 55, travelMode: 'bike' });

@@ -23,6 +23,10 @@ import { AdminAuthError, adminApi } from './services/adminApi.js';
 // System switches the admin turns on or off for every driver at once
 const CONTROL_LABELS = {
   signalAdvisory: { label: 'Signal countdown & speed advice', desc: 'Next-signal timer and green-wave speed on the driver map' },
+  greenWave: {
+    label: 'Green wave (no red lights)',
+    desc: 'Advise the speed that reaches every signal on green; drivers see green or a short wait, never red',
+  },
   v2vBroadcast: { label: 'Driver-to-driver warnings (V2V)', desc: 'Drivers can report hazards and message each other' },
   autoTollDeduction: { label: 'Automatic toll payment', desc: 'Charge the toll when a vehicle passes the toll plaza' },
   overloadEnforcement: { label: 'Overload checks', desc: 'Flag trucks and buses carrying more than 100% load' },

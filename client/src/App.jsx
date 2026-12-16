@@ -19,6 +19,7 @@ import FacilitiesAndCommercePanel from './components/FacilitiesAndCommercePanel.
 import HazardAlertBanner from './components/HazardAlertBanner.jsx';
 import HelpPanel from './components/HelpPanel.jsx';
 import HomeAndMapPanel from './components/HomeAndMapPanel.jsx';
+import MedicalAlertBanner from './components/MedicalAlertBanner.jsx';
 import SafetyPanel from './components/SafetyPanel.jsx';
 import SosPanel from './components/SosPanel.jsx';
 import TripHome from './components/TripHome.jsx';
@@ -74,6 +75,8 @@ export default function App() {
   const [v2vMessages, setV2vMessages] = useState([]);
   const [hazardAlerts, setHazardAlerts] = useState([]);
   const [emergencies, setEmergencies] = useState([]); // other drivers' live SOS
+  const [medicalCars, setMedicalCars] = useState([]); // cars within 30 km rushing a patient to hospital
+  const [vipCars, setVipCars] = useState([]); // VIP movements within 30 km
   const [carsOnline, setCarsOnline] = useState(1);
   const [sosData, setSosData] = useState(null);
   const [facilities, setFacilities] = useState([]);
@@ -141,6 +144,8 @@ export default function App() {
       setV2vMessages(v2vRes?.messages || []);
       setHazardAlerts(v2vRes?.hazardAlerts || []);
       setEmergencies(v2vRes?.emergencies || []);
+      setMedicalCars(v2vRes?.medicalCars || []);
+      setVipCars(v2vRes?.vipCars || []);
       setCarsOnline(v2vRes?.carsOnline || 1);
       setSosData(sosRes);
       setFacilities(facRes?.facilities || []);
@@ -242,6 +247,47 @@ export default function App() {
     await syncAll();
   }
 
+  // ---- Medical emergency: rush the patient to hospital in this car ----
+  async function handleStartMedical() {
+    const res = await iboxApi.startMedical(await gpsFixIfOn());
+    await syncAll();
+    return res;
+  }
+
+  async function handleRefreshHospitals() {
+    const res = await iboxApi.refreshHospitals(await gpsFixIfOn());
+    await syncAll();
+    return res;
+  }
+
+  async function handleGoToHospital(hospitalId) {
+    const res = await iboxApi.goToHospital(hospitalId, await gpsFixIfOn());
+    if (res?.ok !== false) {
+      setActiveTab('home'); // straight into navigation to the hospital
+      setTripPlanned(true);
+      setMapRequest('navigate');
+    }
+    await syncAll();
+    return res;
+  }
+
+  async function handleEndMedical() {
+    await iboxApi.endMedical();
+    await syncAll();
+  }
+
+  // ---- VIP movement (SOS menu → More) ----
+  async function handleStartVip() {
+    const res = await iboxApi.startVip(await gpsFixIfOn());
+    await syncAll();
+    return res;
+  }
+
+  async function handleEndVip() {
+    await iboxApi.endVip();
+    await syncAll();
+  }
+
   async function handlePayBill(billId) {
     await iboxApi.payBill(billId);
     await syncAll();
@@ -314,6 +360,8 @@ export default function App() {
   const primaryVehicle = vehicles.find((v) => v.isPrimary) || vehicles[0];
   const overallSafety = primaryVehicle?.safety?.overallLevel || 'green';
   const sosActive = Boolean(sosData?.sosState?.active);
+  const medical = sosData?.medical?.active ? sosData.medical : null; // this car's own medical emergency
+  const vip = sosData?.vip?.active ? sosData.vip : null; // this car's own VIP movement
   const alertsMuted = muted || controls?.speedAlertSound === false;
   const safetyLabel = { green: 'All good', amber: 'Check vehicle', red: 'Vehicle alert' }[overallSafety];
 
@@ -403,9 +451,9 @@ export default function App() {
         <div className="topbar-actions">
           <div className="topbar-status">
             {canAccessApp && (
-              <span className={`pill ${sosActive ? 'red' : overallSafety}`}>
+              <span className={`pill ${sosActive || medical ? 'red' : overallSafety}`}>
                 <span className="dot" />
-                {sosActive ? 'SOS active' : safetyLabel}
+                {sosActive ? 'SOS active' : medical ? 'Medical emergency' : vip ? 'VIP movement' : safetyLabel}
               </span>
             )}
 
@@ -472,6 +520,7 @@ export default function App() {
 
       {canAccessApp && (
         <div className="container hazard-alert-wrap">
+          <MedicalAlertBanner medicalCars={medicalCars} vipCars={vipCars} muted={alertsMuted} />
           <EmergencyAlertBanner
             emergencies={emergencies}
             muted={muted}
@@ -516,6 +565,15 @@ export default function App() {
             sosState={sosData?.sosState}
             onTriggerSOS={handleTriggerSOS}
             onResolveSOS={handleResolveSOS}
+            medical={medical}
+            medicalCars={medicalCars}
+            vip={vip}
+            vipCars={vipCars}
+            onStartVip={handleStartVip}
+            onEndVip={handleEndVip}
+            onStartMedical={handleStartMedical}
+            onGoToHospital={handleGoToHospital}
+            onEndMedical={handleEndMedical}
             carsOnline={carsOnline}
             user={user}
             onOpenProfile={() => setActiveTab('auth')}
@@ -549,6 +607,14 @@ export default function App() {
             muted={alertsMuted}
             onTriggerSOS={handleTriggerSOS}
             onResolveSOS={handleResolveSOS}
+            medical={medical}
+            onStartMedical={handleStartMedical}
+            onGoToHospital={handleGoToHospital}
+            onRefreshHospitals={handleRefreshHospitals}
+            onEndMedical={handleEndMedical}
+            vip={vip}
+            onStartVip={handleStartVip}
+            onEndVip={handleEndVip}
           />
         )}
 

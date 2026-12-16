@@ -5,6 +5,9 @@ import { fetchRoadSignals } from '../shared/roadRoute.js';
 // saved, so drivers on them see every signal at once instead of waiting minutes for the
 // public map servers. Either direction works: Kanyakumari → Chennai reuses Chennai → Kanyakumari.
 export const MAIN_ROUTES = [
+  ['Trivandrum', 'Bengaluru'],
+  ['Trivandrum', 'Chennai'],
+  ['Trivandrum', 'Palakkad'],
   ['Palakkad', 'Coimbatore'],
   ['Coimbatore', 'Chennai'],
   ['Chennai', 'Bengaluru'],

@@ -268,7 +268,8 @@ export const iboxApi = {
           activeRoute,
           activeRoute.cruiseSpeedKmh || 50,
           Date.now(),
-          offlineState.adminControls.ambulancePriorityMode
+          offlineState.adminControls.ambulancePriorityMode,
+          { greenWave: offlineState.adminControls.greenWave !== false }
         );
         return {
           simulated: true,
@@ -311,6 +312,8 @@ export const iboxApi = {
               primary.speedKmh = routeDef.cruiseSpeedKmh;
               delete primary.waitingAtSignal;
               delete primary.cruiseKmh;
+              delete primary.greenWaveCruise; // a new speed from the driver; the green wave eases from it
+              delete primary.manualSpeed;
             }
           }
         }
@@ -319,7 +322,8 @@ export const iboxApi = {
           routeDef,
           routeDef.cruiseSpeedKmh,
           Date.now(),
-          offlineState.adminControls.ambulancePriorityMode
+          offlineState.adminControls.ambulancePriorityMode,
+          { greenWave: offlineState.adminControls.greenWave !== false }
         );
         pushOfflineNotification(
           'green',
@@ -516,6 +520,10 @@ export const iboxApi = {
             // A manual speed change overrides any red-light wait
             delete primary.waitingAtSignal;
             delete primary.cruiseKmh;
+            delete primary.greenWaveCruise; // a new speed from the driver; the green wave eases from it
+            // Changed mid-drive (not setting off): held as the driver's own speed, see speedAdvisory
+            if (patch.liveLocation === undefined && primary.speedKmh > 0) primary.manualSpeed = true;
+            else delete primary.manualSpeed;
           }
           if (patch.seatBelt !== undefined) primary.seatBelt = Boolean(patch.seatBelt);
           if (patch.doorOpen !== undefined) primary.doorOpen = Boolean(patch.doorOpen);
@@ -526,6 +534,7 @@ export const iboxApi = {
           if (patch.liveLocation !== undefined) primary.liveLocation = Boolean(patch.liveLocation);
           if (patch.gpsMode !== undefined) {
             primary.gpsMode = Boolean(patch.gpsMode);
+            delete primary.greenBands; // worked out at the demo's pace, not for real driving
             if (primary.gpsMode) primary.direction = 1;
           }
           if (patch.activeLoc && LOCKED_LOCATIONS[patch.activeLoc]) {
@@ -799,6 +808,49 @@ export const iboxApi = {
       timeoutMs: 20000,
     });
     return res.data;
+  },
+
+  // Medical emergency: the car's hospital symbol is shared with drivers within 30 km
+  // through the server, so it has no offline twin either
+  async startMedical(latLng = null) {
+    const res = await apiFetch('/api/medical/start', {
+      method: 'POST',
+      body: JSON.stringify({ latLng }),
+      timeoutMs: 20000,
+    });
+    return res.data;
+  },
+
+  async refreshHospitals(latLng = null) {
+    const res = await apiFetch('/api/medical/hospitals', {
+      method: 'POST',
+      body: JSON.stringify({ latLng }),
+      timeoutMs: 20000,
+    });
+    return res.data;
+  },
+
+  async goToHospital(hospitalId, fromLatLng = null) {
+    const res = await apiFetch('/api/medical/hospital', {
+      method: 'POST',
+      body: JSON.stringify({ hospitalId, fromLatLng }),
+      timeoutMs: 20000,
+    });
+    return res.data;
+  },
+
+  async endMedical() {
+    return (await apiFetch('/api/medical/end', { method: 'POST' })).data;
+  },
+
+  // VIP movement: a purple dot on this car for drivers within 30 km (needs the server)
+  async startVip(latLng = null) {
+    const res = await apiFetch('/api/vip/start', { method: 'POST', body: JSON.stringify({ latLng }), timeoutMs: 20000 });
+    return res.data;
+  },
+
+  async endVip() {
+    return (await apiFetch('/api/vip/end', { method: 'POST' })).data;
   },
 
   async getFacilities() {

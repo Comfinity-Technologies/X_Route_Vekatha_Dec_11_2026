@@ -2578,6 +2578,78 @@ label.btn.disabled {
   text-overflow: ellipsis;
 }
 
+/* Hold-your-speed advisory: off the speed that makes the signal green */
+.nav-glosa {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: var(--red);
+  color: #fff;
+  box-shadow: var(--shadow-float);
+  pointer-events: auto;
+  animation: nav-glosa-pulse 1.2s ease-in-out infinite alternate;
+}
+
+.nav-glosa.faster {
+  background: var(--amber);
+}
+
+.nav-glosa-kmh {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  background: #fff;
+  color: #202124;
+  border: 4px solid rgba(0, 0, 0, 0.18);
+  line-height: 1;
+}
+
+.nav-glosa-kmh strong {
+  font-size: 19px;
+}
+
+.nav-glosa-kmh small {
+  font-size: 9px;
+  margin-top: -8px;
+}
+
+.nav-glosa-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.nav-glosa-text strong {
+  font-size: 17px;
+  line-height: 1.2;
+}
+
+.nav-glosa-text span {
+  font-size: 13px;
+  opacity: 0.92;
+}
+
+@keyframes nav-glosa-pulse {
+  from {
+    filter: brightness(1);
+  }
+  to {
+    filter: brightness(1.12);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nav-glosa {
+    animation: none;
+  }
+}
+
 .nav-fabs {
   position: absolute;
   right: 12px;
@@ -4445,4 +4517,403 @@ label.btn.disabled {
 .planner-field .place-suggest {
   right: 0;
   z-index: 60;
+}
+
+/* ===================================================================
+   Medical emergency: a car rushing a patient to hospital
+   =================================================================== */
+.medical-card.on {
+  border-color: var(--red);
+  box-shadow: 0 0 0 2px rgba(217, 48, 37, 0.18), var(--shadow-float);
+}
+
+.medical-big-btn {
+  letter-spacing: 0.04em;
+}
+
+.medical-big-btn:disabled {
+  opacity: 0.7;
+  cursor: wait;
+}
+
+.medical-alert-icon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--red);
+  color: #fff;
+}
+
+.hospital-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hospital-list .btn {
+  flex-shrink: 0;
+}
+
+.hospital-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-soft);
+}
+
+.hospital-row.current {
+  border-color: var(--red);
+  background: var(--red-bg);
+}
+
+.hospital-row-icon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--red);
+  color: #fff;
+}
+
+.hospital-row-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.hospital-row-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+/* The navigation sheet is short: the list scrolls inside it */
+.hospital-list.compact {
+  max-height: 38vh;
+  overflow-y: auto;
+}
+
+.hospital-list.compact .hospital-row {
+  padding: 8px 10px;
+}
+
+.nav-medical-btn {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  margin-bottom: 10px;
+  padding: 12px 14px;
+  border: none;
+  border-radius: 14px;
+  background: var(--red);
+  color: #fff;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(217, 48, 37, 0.3);
+}
+
+.nav-medical-btn span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nav-medical-btn strong {
+  font-size: 15px;
+}
+
+.nav-medical-btn small {
+  font-size: 12.5px;
+  opacity: 0.92;
+}
+
+/* Another car's medical emergency on the street / satellite map: it moves with the car */
+.gm-medical .gm-sos-dot {
+  background: #d93025;
+}
+
+.gm-medical .gm-sos-ring {
+  background: rgba(217, 48, 37, 0.4);
+  animation-duration: 1.1s;
+}
+
+/* Your own car while your medical emergency is on */
+.gm-medical-badge {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: #d93025;
+  border: 2px solid #fff;
+  box-shadow: 0 0 0 0 rgba(217, 48, 37, 0.6), 0 1px 4px rgba(0, 0, 0, 0.4);
+  animation: medicalBadge 1.2s ease-out infinite;
+}
+
+.gm-medical-badge svg {
+  width: 14px;
+  height: 14px;
+}
+
+.gm-me .gm-medical-badge {
+  top: 18px;
+  right: 18px;
+}
+
+@keyframes medicalBadge {
+  0% {
+    box-shadow: 0 0 0 0 rgba(217, 48, 37, 0.6), 0 1px 4px rgba(0, 0, 0, 0.4);
+  }
+  100% {
+    box-shadow: 0 0 0 14px rgba(217, 48, 37, 0), 0 1px 4px rgba(0, 0, 0, 0.4);
+  }
+}
+
+/* Offline map */
+.lf-medical-mark {
+  min-width: 26px;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.lf-vehicle .lf-medical-badge {
+  position: absolute;
+  top: -10px;
+  right: -12px;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  font-size: 13px;
+  color: #fff;
+  background: #d93025;
+  border: 2px solid #fff;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gm-medical-badge {
+    animation: none;
+  }
+}
+
+/* Hospitals near a medical emergency: red pins to tap and go */
+.gm-hospital {
+  cursor: pointer;
+}
+
+.gm-hospital-pin {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50% 50% 50% 0;
+  transform: rotate(-45deg);
+  background: #d93025;
+  border: 2px solid #fff;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.4);
+}
+
+.gm-hospital-pin svg {
+  transform: rotate(45deg);
+}
+
+.gm-hospital.nearest .gm-hospital-pin {
+  width: 36px;
+  height: 36px;
+}
+
+/* The one being driven to */
+.gm-hospital.current .gm-hospital-pin {
+  width: 38px;
+  height: 38px;
+  background: #1e8e3e;
+}
+
+.gm-hospital-go {
+  background: #d93025;
+  color: #fff;
+  border-color: #d93025;
+}
+
+.gm-hospital-go[hidden] {
+  display: none;
+}
+
+.gm-hospital-note:empty {
+  display: none;
+}
+
+.gm-hospital-note {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #c5221f;
+}
+
+.lf-hospital {
+  animation: none;
+}
+
+.lf-hospital.current {
+  background: #1e8e3e;
+}
+
+/* Green wave: a signal no speed can reach on green is a neutral short wait, never red */
+.pill.wait {
+  background: var(--surface-soft);
+  border-color: var(--border);
+  color: #5f6368;
+}
+
+.signal-lamp.wait {
+  background: #9aa0a6;
+  box-shadow: 0 0 0 3px rgba(154, 160, 166, 0.25);
+}
+
+.next-signal.wait,
+.nav-signal.wait {
+  border-left-color: #9aa0a6;
+}
+
+.nav-fab-dot.wait {
+  background: #9aa0a6;
+}
+
+.gm-signal.c-wait,
+.gm-signal.c-passed {
+  --lamp: #9aa0a6;
+}
+
+.gm-signal.c-passed {
+  opacity: 0.6;
+}
+
+/* Signals on the map, labelled with distance and the speed to hold for green */
+.gm-signal:has(.gm-sig-t) {
+  padding-right: 8px;
+}
+
+.gm-sig-t {
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.gm-signal.c-green .gm-sig-t {
+  color: #137333;
+}
+
+/* Arrived at the hospital at the end of a medical emergency */
+.nav-arrived.hospital .nav-arrived-flag {
+  background: #d93025;
+  color: #fff;
+}
+
+.nav-arrived-note {
+  margin-top: 2px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #137333;
+}
+
+/* VIP movement: purple, on your car and as a moving dot on other drivers' maps */
+.gm-vip .gm-sos-dot {
+  background: #8e24aa;
+  font-size: 9px;
+}
+
+.gm-vip .gm-sos-ring {
+  background: rgba(142, 36, 170, 0.35);
+}
+
+.gm-medical-badge.gm-vip-badge {
+  right: auto;
+  left: -8px;
+  width: auto;
+  min-width: 26px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #8e24aa;
+  font: 800 9px/20px var(--font-display);
+  letter-spacing: 0.04em;
+  color: #fff;
+  animation: vipBadge 1.4s ease-out infinite;
+}
+
+.gm-me .gm-medical-badge.gm-vip-badge {
+  left: 14px;
+}
+
+@keyframes vipBadge {
+  0% {
+    box-shadow: 0 0 0 0 rgba(142, 36, 170, 0.55), 0 1px 4px rgba(0, 0, 0, 0.4);
+  }
+  100% {
+    box-shadow: 0 0 0 12px rgba(142, 36, 170, 0), 0 1px 4px rgba(0, 0, 0, 0.4);
+  }
+}
+
+.lf-vip-mark {
+  background: #8e24aa;
+  font-size: 10px;
+}
+
+.lf-vehicle .lf-vip-badge {
+  right: auto;
+  left: -12px;
+  background: #8e24aa;
+}
+
+.vip-alert {
+  border-color: #8e24aa;
+}
+
+.vip-alert .medical-alert-icon {
+  background: #8e24aa;
+}
+
+.pill.vip {
+  background: #f3e5f5;
+  border-color: rgba(142, 36, 170, 0.3);
+  color: #6a1b9a;
+}
+
+.nav-report-btn.vip {
+  background: #f3e5f5;
+  color: #6a1b9a;
+}
+
+.nav-report-btn.more {
+  background: var(--surface-soft);
+  color: var(--text);
+}
+
+.vip-card.on {
+  border-color: #8e24aa;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gm-medical-badge.gm-vip-badge {
+    animation: none;
+  }
+}
+
+.vip-btn {
+  background: #8e24aa;
+  border-color: #8e24aa;
+  color: #fff;
 }

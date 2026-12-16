@@ -7,15 +7,22 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { useLookupStore } from '../shared/lookupCache.js';
+import { openDatabase } from './db.js';
 import { createFileStore } from './fileStore.js';
 import { MAIN_ROUTES, preloadMainRoutes } from './mainRoutes.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+try {
+  process.loadEnvFile(path.resolve(__dirname, '../.env'));
+} catch {
+  // no .env: use the cache file
+}
+const db = process.env.DATABASE_URL ? await openDatabase(process.env.DATABASE_URL) : null;
 const cacheFile = process.env.LOOKUP_CACHE_FILE || path.resolve(__dirname, 'data/lookup-cache.json');
-const store = createFileStore(cacheFile);
+const store = db ? await db.openLookupStore() : createFileStore(cacheFile);
 useLookupStore(store);
 
-console.log(`Preloading real traffic signals for ${MAIN_ROUTES.length} main routes into ${cacheFile}`);
+console.log(`Preloading real traffic signals for ${MAIN_ROUTES.length} main routes into ${db ? 'Postgres' : cacheFile}`);
 const results = await preloadMainRoutes({
   log: (r) =>
     console.log(
@@ -24,6 +31,7 @@ const results = await preloadMainRoutes({
         : `  ${r.route}: ${r.signals} signals${r.missingStretches ? `, ${r.missingStretches} stretch(es) still missing — run again later` : ''} (${r.seconds}s)`
     ),
 });
-store.flush();
+await store.flush();
+await db?.close();
 const complete = results.filter((r) => r.signals != null && !r.missingStretches).length;
 console.log(`Done: ${complete}/${results.length} routes complete.`);

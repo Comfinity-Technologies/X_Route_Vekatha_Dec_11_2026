@@ -33,6 +33,7 @@ import {
 import {
   buildGeometry,
   fetchRoadSignals,
+  fetchNearbyHospitals,
   fetchRouteGeometry,
   findDetour,
   measureRoadDistance,
@@ -41,6 +42,7 @@ import {
 } from '../shared/roadRoute.js';
 import { buildRouteDefinitionAnywhere, geocodePlace, suggestPlaces, validLatLng } from '../shared/geocode.js';
 import { useLookupStore } from '../shared/lookupCache.js';
+import { openDatabase } from './db.js';
 import { createFileStore } from './fileStore.js';
 import { preloadMainRoutes } from './mainRoutes.js';
 import {
@@ -62,7 +64,22 @@ try {
   // no .env: everything has a fallback
 }
 
-export function createApp() {
+/**
+ * Opens the Postgres database when DATABASE_URL is set and loads what it keeps, so
+ * createApp can stay synchronous. Returns null (JSON files in server/data/) otherwise.
+ */
+export async function openStorage() {
+  if (!process.env.DATABASE_URL) return null;
+  const db = await openDatabase(process.env.DATABASE_URL);
+  const [drivers, sessions, lookupStore] = await Promise.all([
+    db.loadDrivers(),
+    db.loadSessions(),
+    db.openLookupStore(),
+  ]);
+  return { db, drivers, sessions, lookupStore };
+}
+
+export function createApp({ storage = null } = {}) {
   const app = express();
   app.use(cors());
   app.use(express.json({ limit: '512kb' })); // room for a profile photo
@@ -94,21 +111,36 @@ export function createApp() {
     next();
   });
 
-  // Registered drivers persist across restarts (and demo resets) in a JSON file.
+  // Registered drivers persist across restarts (and demo resets): in Postgres when
+  // DATABASE_URL is set (see openStorage), otherwise in a JSON file.
   // DRIVERS_FILE=off keeps them in memory only (used by the smoke test).
+  const db = storage?.db || null;
   const driversFile =
-    process.env.DRIVERS_FILE === 'off'
+    db || process.env.DRIVERS_FILE === 'off'
       ? null
       : process.env.DRIVERS_FILE || path.resolve(__dirname, 'data/drivers.json');
   let drivers = createDriverRegistry();
-  if (driversFile && fs.existsSync(driversFile)) {
+  if (db) {
+    // The demo driver is added on first run, so it can always sign in
+    for (const account of drivers) {
+      if (!storage.drivers.some((a) => licenceKey(a.licenceNo) === licenceKey(account.licenceNo))) {
+        db.saveDriver(licenceKey(account.licenceNo), account);
+      }
+    }
+    drivers = [
+      ...drivers.filter((d) => !storage.drivers.some((a) => licenceKey(a.licenceNo) === licenceKey(d.licenceNo))),
+      ...storage.drivers,
+    ];
+  } else if (driversFile && fs.existsSync(driversFile)) {
     try {
       drivers = JSON.parse(fs.readFileSync(driversFile, 'utf8'));
     } catch (err) {
       console.warn(`Could not read ${driversFile}; starting with the demo driver only.`, err.message);
     }
   }
-  function saveDrivers() {
+  /** Saves after a sign-up or profile change; account is the one that changed. */
+  function saveDrivers(account) {
+    if (db) return db.saveDriver(licenceKey(account.licenceNo), account);
     if (!driversFile) return;
     try {
       fs.mkdirSync(path.dirname(driversFile), { recursive: true });
@@ -118,10 +150,11 @@ export function createApp() {
     }
   }
 
-  // Who is signed in on which car, kept on disk: a server restart (or a car idling out)
-  // must not throw a driver back to the login screen. Only logout or a demo reset ends it.
+  // Who is signed in on which car, kept in the database or on disk: a server restart (or a
+  // car idling out) must not throw a driver back to the login screen. Only logout or a demo
+  // reset ends it.
   const sessionsFile = driversFile && path.resolve(path.dirname(driversFile), 'sessions.json');
-  let sessions = {};
+  let sessions = db ? { ...storage.sessions } : {};
   if (sessionsFile && fs.existsSync(sessionsFile)) {
     try {
       sessions = JSON.parse(fs.readFileSync(sessionsFile, 'utf8'));
@@ -129,7 +162,8 @@ export function createApp() {
       console.warn(`Could not read ${sessionsFile}; drivers will need to sign in again.`, err.message);
     }
   }
-  function saveSessions() {
+  function saveSessions(carId) {
+    if (db) return db.saveSession(carId, sessions[carId] || null);
     if (!sessionsFile) return;
     try {
       fs.mkdirSync(path.dirname(sessionsFile), { recursive: true });
@@ -146,7 +180,7 @@ export function createApp() {
     } else {
       delete sessions[car.id];
     }
-    saveSessions();
+    saveSessions(car.id);
   }
   function restoreSession(car) {
     const saved = sessions[car.id];
@@ -175,9 +209,11 @@ export function createApp() {
   }
 
   // Road shapes, real signals and place lookups are slow to fetch (minutes for a long
-  // highway), so keep them on disk: a route looked up once is instant from then on.
-  // LOOKUP_CACHE_FILE=off keeps them in memory only (used by the smoke test).
-  if (process.env.LOOKUP_CACHE_FILE !== 'off') {
+  // highway), so keep them in the database or on disk: a route looked up once is instant
+  // from then on. LOOKUP_CACHE_FILE=off keeps them in memory only (used by the smoke test).
+  if (storage?.lookupStore) {
+    useLookupStore(storage.lookupStore);
+  } else if (process.env.LOOKUP_CACHE_FILE !== 'off') {
     useLookupStore(
       createFileStore(process.env.LOOKUP_CACHE_FILE || path.resolve(__dirname, 'data/lookup-cache.json'))
     );
@@ -247,9 +283,12 @@ export function createApp() {
       if (car.id !== 'default' && now - car.lastSeenMs > CAR_IDLE_MS) {
         cars.delete(car.id);
         clearEmergency(car.id);
+        endMedical(car, 'gone');
+        endVip(car, 'gone');
         continue;
       }
       advanceSimulationTick(car.sim, 0.5);
+      checkMedicalArrival(car);
     }
   }, 500);
   if (typeof tickHandle.unref === 'function') tickHandle.unref();
@@ -406,6 +445,158 @@ export function createApp() {
     }
   }
 
+  // --- Medical emergency: a car rushing a patient to hospital itself ---
+  // Unlike SOS the car keeps driving: a hospital symbol rides on it, and every car within
+  // 30 km sees it move on their map (and is told to make way) until it reaches the hospital.
+  const medicalRuns = new Map(); // carId -> run
+  const MEDICAL_RADIUS_KM = 30;
+  const MEDICAL_POSITION_MS = 1000; // how often the moving car's spot is worked out again
+
+  function medicalView(run) {
+    if (!run) return { active: false };
+    return {
+      active: true,
+      id: run.id,
+      startedAt: run.startedAt,
+      latLng: run.latLng,
+      hospital: run.hospital,
+      hospitals: run.hospitals,
+      hospitalsLoading: run.hospitalsLoading,
+    };
+  }
+
+  /** The medical car's own polls keep its spot current: where it is on the road now. */
+  async function refreshMedicalPosition(car, run, runs = medicalRuns) {
+    if (Date.now() - run.positionAtMs < MEDICAL_POSITION_MS) return;
+    run.positionAtMs = Date.now();
+    const at = await currentPosition(car.sim, null).catch(() => null);
+    if (at && runs.get(car.id) === run) run.latLng = at;
+  }
+
+  /** Nearby hospitals from where the car is now (kept on the run for its own screens). */
+  async function loadHospitals(car, run) {
+    if (process.env.ROAD_DISTANCE === 'off' || !run.latLng) {
+      run.hospitalsLoading = false;
+      return;
+    }
+    run.hospitalsLoading = true;
+    const found = await fetchNearbyHospitals(run.latLng, { geoapifyKey: process.env.GEOAPIFY_KEY }).catch(() => null);
+    if (medicalRuns.get(car.id) !== run) return;
+    run.hospitalsLoading = false;
+    if (found) run.hospitals = found;
+  }
+
+  /** Medical cars within 30 km of this car, nearest first; one just come in range is announced. */
+  function medicalFor(car) {
+    return movingRunsNear(car, medicalRuns, {
+      level: 'red',
+      module: 'Medical emergency',
+      announce: (run, away) => `Medical emergency vehicle${away}: ${run.from} is taking a patient to hospital. Please give way.`,
+    });
+  }
+
+  /**
+   * Cars on the move that drivers within 30 km must know about (a medical emergency, a VIP
+   * movement), nearest first; one that has just come in range is announced once.
+   */
+  function movingRunsNear(car, runs, { level, module, announce }) {
+    const me = approxPosition(car.sim);
+    const list = [];
+    for (const run of runs.values()) {
+      if (run.fromCarId === car.id || !run.latLng) continue;
+      const km = me ? haversineKm(me, run.latLng) : null;
+      if (km != null && km > MEDICAL_RADIUS_KM) {
+        run.seenBy.delete(car.id);
+        continue;
+      }
+      const seen = run.seenBy.get(car.id);
+      if (!seen) {
+        const text = announce(run, km != null ? ` ${formatKmAway(km)}` : ' nearby');
+        car.sim.v2vLog.unshift({
+          id: `V2V-${run.id}-${car.id}-${Date.now()}`,
+          from: run.from,
+          to: 'All drivers within 30 km',
+          level,
+          message: text,
+          timestamp: nowTimeStr(),
+        });
+        pushNotification(car.sim, level, module, text);
+      }
+      // Closing in on you or moving away; only a real change (30 m+) counts
+      const moved = km != null && seen?.km != null && Math.abs(km - seen.km) >= 0.03;
+      const approaching = moved ? km < seen.km : seen?.approaching ?? null;
+      run.seenBy.set(car.id, { km: moved || seen?.km == null ? km : seen.km, approaching });
+      list.push({
+        id: run.id,
+        from: run.from,
+        phone: run.phone,
+        latLng: run.latLng,
+        startedAt: run.startedAt,
+        hospital: run.hospital?.name || null,
+        distanceKm: km != null ? Number(km.toFixed(2)) : null,
+        approaching,
+      });
+    }
+    return list.sort((a, b) => (a.distanceKm ?? Infinity) - (b.distanceKm ?? Infinity));
+  }
+
+  // --- VIP movement: an important person's car, shown to drivers within 30 km ---
+  // A purple dot rides on the car (it keeps driving) until its driver turns it off.
+  const vipRuns = new Map(); // carId -> run
+
+  function vipFor(car) {
+    return movingRunsNear(car, vipRuns, {
+      level: 'amber',
+      module: 'VIP movement',
+      announce: (run, away) => `VIP movement${away}: an important person is travelling this way with ${run.from}. Expect the road to be cleared.`,
+    });
+  }
+
+  function endVip(car, why = 'ended') {
+    const run = vipRuns.get(car.id);
+    if (!run) return;
+    vipRuns.delete(car.id);
+    if (why === 'ended') pushNotification(car.sim, 'green', 'VIP movement', 'VIP movement turned off.');
+    for (const viewerId of run.seenBy.keys()) {
+      const viewer = cars.get(viewerId);
+      if (viewer) pushNotification(viewer.sim, 'green', 'VIP movement', `${run.from}: VIP movement is over.`);
+    }
+  }
+
+  function vipView(run) {
+    return run ? { active: true, id: run.id, startedAt: run.startedAt, latLng: run.latLng } : { active: false };
+  }
+
+  /** Ends a car's medical emergency: reached the hospital, turned off, reset or gone. */
+  function endMedical(car, why = 'ended') {
+    const run = medicalRuns.get(car.id);
+    if (!run) return;
+    medicalRuns.delete(car.id);
+    const sim = car.sim;
+    // Green signals stay on only while an SOS still needs them
+    if (!sim.sosState?.active) sim.adminControls.ambulancePriorityMode = false;
+    const where = run.hospital?.name || 'the hospital';
+    if (why === 'arrived') {
+      pushNotification(sim, 'green', 'Medical emergency', `Reached ${where}. Medical emergency turned off.`);
+    } else if (why === 'ended') {
+      pushNotification(sim, 'green', 'Medical emergency', 'Medical emergency turned off.');
+    }
+    for (const viewerId of run.seenBy.keys()) {
+      const viewer = cars.get(viewerId);
+      const what = why === 'arrived' ? `reached ${where}` : 'is no longer a medical emergency';
+      if (viewer) pushNotification(viewer.sim, 'green', 'Medical emergency', `${run.from} ${what}.`);
+    }
+  }
+
+  /** The drive to the chosen hospital is over: the patient is there. */
+  function checkMedicalArrival(car) {
+    const run = medicalRuns.get(car.id);
+    if (!run?.routeId) return;
+    const primary = getPrimaryVehicle(car.sim);
+    if (car.sim.activeRoute?.id !== run.routeId || !primary) return;
+    if (primary.direction >= 0 ? primary.progress >= 0.999 : primary.progress <= 0.001) endMedical(car, 'arrived');
+  }
+
   // --- Health ---
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -451,7 +642,7 @@ export function createApp() {
     if (!result.ok) {
       return res.status(result.status).json({ ok: false, message: result.message });
     }
-    saveDrivers();
+    saveDrivers(result.account);
     const user = signInDriver(sim, result.account);
     rememberSession(req.car);
     pushNotification(sim, 'green', 'Auth', `New licensed driver registered: ${user.name} (${user.licenceNo}).`);
@@ -465,7 +656,7 @@ export function createApp() {
     }
     const result = updateDriverPhoto(drivers, sim.user.licenceNo, req.body?.photo);
     if (!result.ok) return res.status(result.status).json({ ok: false, message: result.message });
-    saveDrivers();
+    saveDrivers(result.account);
     sim.user.photo = result.account.photo;
     res.json({ ok: true, simulated: true, user: sim.user });
   });
@@ -506,7 +697,8 @@ export function createApp() {
       activeRoute,
       activeRoute.cruiseSpeedKmh || 50,
       Date.now(),
-      sim.adminControls.ambulancePriorityMode
+      sim.adminControls.ambulancePriorityMode,
+      { greenWave: sim.adminControls.greenWave !== false }
     );
     res.json({
       simulated: true,
@@ -540,6 +732,8 @@ export function createApp() {
           primary.speedKmh = routeDef.cruiseSpeedKmh;
           delete primary.waitingAtSignal;
           delete primary.cruiseKmh;
+          delete primary.greenWaveCruise; // a new speed from the driver; the green wave eases from it
+          delete primary.manualSpeed;
         }
       }
     }
@@ -548,7 +742,8 @@ export function createApp() {
       routeDef,
       routeDef.cruiseSpeedKmh,
       Date.now(),
-      sim.adminControls.ambulancePriorityMode
+      sim.adminControls.ambulancePriorityMode,
+      { greenWave: sim.adminControls.greenWave !== false }
     );
     pushNotification(sim, 
       'green',
@@ -713,6 +908,10 @@ export function createApp() {
       // A manual speed change overrides any red-light wait
       delete primary.waitingAtSignal;
       delete primary.cruiseKmh;
+      delete primary.greenWaveCruise; // a new speed from the driver; the green wave eases from it
+      // Changed mid-drive (not setting off): held as the driver's own speed, see speedAdvisory
+      if (body.liveLocation === undefined && primary.speedKmh > 0) primary.manualSpeed = true;
+      else delete primary.manualSpeed;
     }
     if (body.seatBelt !== undefined) primary.seatBelt = Boolean(body.seatBelt);
     if (body.doorOpen !== undefined) primary.doorOpen = Boolean(body.doorOpen);
@@ -729,9 +928,12 @@ export function createApp() {
       primary.speedKmh = 0;
       delete primary.waitingAtSignal;
       delete primary.cruiseKmh;
+      delete primary.greenWaveCruise; // a new speed from the driver; the green wave eases from it
+      delete primary.manualSpeed;
     }
     if (body.gpsMode !== undefined) {
       primary.gpsMode = Boolean(body.gpsMode);
+      delete primary.greenBands; // worked out at the demo's pace, not for real driving
       if (primary.gpsMode) primary.direction = 1; // GPS fixes are placed along the planned direction
     }
 
@@ -829,6 +1031,8 @@ export function createApp() {
       messages: sim.v2vLog,
       hazardAlerts: (sim.hazardAlerts || []).filter((a) => live.has(a.hazardId)),
       emergencies: emergenciesFor(req.car),
+      medicalCars: medicalFor(req.car),
+      vipCars: vipFor(req.car),
       carsOnline: [...cars.values()].filter((c) => now - c.lastSeenMs < CAR_ONLINE_MS).length,
     });
   });
@@ -918,6 +1122,11 @@ export function createApp() {
   app.get('/api/sos', (req, res) => {
     const sim = req.car.sim;
     const mine = emergencies.get(req.car.id);
+    // In the background: a slow road lookup must never hold up the poll
+    const medical = medicalRuns.get(req.car.id);
+    if (medical) refreshMedicalPosition(req.car, medical).catch(() => {});
+    const vip = vipRuns.get(req.car.id);
+    if (vip) refreshMedicalPosition(req.car, vip, vipRuns).catch(() => {});
     res.json({
       simulated: true,
       sosState: {
@@ -930,6 +1139,8 @@ export function createApp() {
         phone: sim.user.emergencyContactPhone,
       },
       emergencyServices: sim.emergencyServices,
+      medical: medicalView(medicalRuns.get(req.car.id)),
+      vip: vipView(vipRuns.get(req.car.id)),
     });
   });
 
@@ -1010,7 +1221,7 @@ export function createApp() {
       contactNotified: false,
       ambulancePriorityActive: false,
     };
-    sim.adminControls.ambulancePriorityMode = false;
+    sim.adminControls.ambulancePriorityMode = medicalRuns.has(req.car.id); // still green for a medical run
     clearEmergency(req.car.id);
     pushNotification(sim, 'green', 'SOS', 'SOS alert cleared and corridor signals restored.');
     res.json({ ok: true, simulated: true, sosState: sim.sosState });
@@ -1048,6 +1259,123 @@ export function createApp() {
 
     res.json({ ok: true, simulated: true, activeRoute: routeDef, plan });
   }));
+
+  // Medical emergency from the SOS menu: no waiting for an ambulance. The car carries a
+  // hospital symbol that drivers within 30 km see moving, signals turn green for it, and
+  // the nearest hospitals are listed so the driver can head straight to one.
+  app.post('/api/medical/start', safe(async (req, res) => {
+    const car = req.car;
+    const sim = car.sim;
+    const start = await currentPosition(sim, req.body?.latLng);
+    let run = medicalRuns.get(car.id);
+    if (!run) {
+      run = {
+        id: `MED-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        fromCarId: car.id,
+        from: driverLabel(sim),
+        phone: sim.user?.phone || null,
+        startedAt: nowTimeStr(),
+        latLng: start,
+        positionAtMs: Date.now(),
+        hospital: null,
+        routeId: null,
+        hospitals: [],
+        hospitalsLoading: true,
+        seenBy: new Map(), // carId -> { km, approaching }: cars within 30 km already told
+      };
+      medicalRuns.set(car.id, run);
+      sim.adminControls.ambulancePriorityMode = true;
+      pushNotification(sim, 'red', 'Medical emergency', 'Medical emergency on: drivers within 30 km see your car and make way.');
+    } else if (start) {
+      run.latLng = start;
+    }
+    await loadHospitals(car, run);
+    const now = Date.now();
+    const reached = [...cars.values()].filter((c) => {
+      if (c === car || now - c.lastSeenMs > CAR_ONLINE_MS) return false;
+      const theirs = approxPosition(c.sim);
+      return !theirs || !run.latLng || haversineKm(theirs, run.latLng) <= MEDICAL_RADIUS_KM;
+    }).length;
+    res.json({ ok: true, simulated: true, medical: medicalView(run), reached });
+  }));
+
+  // Look for hospitals again from where the car is now
+  app.post('/api/medical/hospitals', safe(async (req, res) => {
+    const run = medicalRuns.get(req.car.id);
+    if (!run) return res.status(409).json({ ok: false, message: 'Medical emergency is not on.' });
+    run.latLng = (await currentPosition(req.car.sim, req.body?.latLng)) || run.latLng;
+    await loadHospitals(req.car, run);
+    res.json({ ok: true, simulated: true, medical: medicalView(run) });
+  }));
+
+  // Drive to the chosen hospital now; the emergency ends by itself on arrival
+  app.post('/api/medical/hospital', safe(async (req, res) => {
+    const car = req.car;
+    const run = medicalRuns.get(car.id);
+    if (!run) return res.status(409).json({ ok: false, message: 'Medical emergency is not on.' });
+    const picked = run.hospitals.find((h) => h.id === req.body?.hospitalId);
+    if (!picked) return res.status(404).json({ ok: false, message: 'That hospital is not in the list any more.' });
+    const start = await currentPosition(car.sim, req.body?.fromLatLng);
+    if (!start) return res.status(409).json({ ok: false, message: 'Your position is unknown.' });
+    if (medicalRuns.get(car.id) !== run) {
+      return res.status(409).json({ ok: false, message: 'Medical emergency was turned off.' });
+    }
+
+    const routeDef = buildRouteDefinition('My location', picked.name, {
+      from: { latLng: start },
+      to: { latLng: picked.latLng },
+    });
+    dropResponder(car.id);
+    const plan = startRoute(car, routeDef, { startDrive: true });
+    run.hospital = { name: picked.name, latLng: picked.latLng };
+    run.routeId = routeDef.id;
+    run.latLng = start;
+    const away = formatKmAway(haversineKm(start, picked.latLng));
+    pushNotification(car.sim, 'red', 'Medical emergency', `Heading to ${picked.name} (${away}). Signals ahead turn green.`);
+    res.json({ ok: true, simulated: true, activeRoute: routeDef, plan, medical: medicalView(run) });
+  }));
+
+  app.post('/api/medical/end', (req, res) => {
+    endMedical(req.car, 'ended');
+    res.json({ ok: true, simulated: true, medical: medicalView(null) });
+  });
+
+  // VIP movement (SOS menu → More): the car keeps driving with a purple dot on it that
+  // every driver within 30 km sees, until its driver turns it off
+  app.post('/api/vip/start', safe(async (req, res) => {
+    const car = req.car;
+    const sim = car.sim;
+    const at = await currentPosition(sim, req.body?.latLng);
+    let run = vipRuns.get(car.id);
+    if (!run) {
+      run = {
+        id: `VIP-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        fromCarId: car.id,
+        from: driverLabel(sim),
+        phone: sim.user?.phone || null,
+        startedAt: nowTimeStr(),
+        latLng: at,
+        positionAtMs: Date.now(),
+        seenBy: new Map(), // carId -> { km, approaching }: cars within 30 km already told
+      };
+      vipRuns.set(car.id, run);
+      pushNotification(sim, 'amber', 'VIP movement', 'VIP movement on: drivers within 30 km see your car in purple.');
+    } else if (at) {
+      run.latLng = at;
+    }
+    const now = Date.now();
+    const reached = [...cars.values()].filter((c) => {
+      if (c === car || now - c.lastSeenMs > CAR_ONLINE_MS) return false;
+      const theirs = approxPosition(c.sim);
+      return !theirs || !run.latLng || haversineKm(theirs, run.latLng) <= MEDICAL_RADIUS_KM;
+    }).length;
+    res.json({ ok: true, simulated: true, vip: vipView(run), reached });
+  }));
+
+  app.post('/api/vip/end', (req, res) => {
+    endVip(req.car, 'ended');
+    res.json({ ok: true, simulated: true, vip: vipView(null) });
+  });
 
   /** Where the car is now: the phone's GPS fix when sent, else its spot on the route. */
   async function currentPosition(sim, fromLatLng) {
@@ -1369,6 +1697,8 @@ export function createApp() {
     Object.assign(car.sim.adminControls, fleetControls);
     upgradeToRoadDistance(car.sim);
     clearEmergency(car.id, 'SOS ended');
+    endMedical(car, 'reset');
+    endVip(car, 'reset');
     rememberSession(car); // a reset signs the driver out
   }
 
@@ -1547,7 +1877,12 @@ const isDirectRun =
 
 if (isDirectRun) {
   const PORT = Number(process.env.PORT) || 4000;
-  const app = createApp();
+  const storage = await openStorage().catch((err) => {
+    console.warn('Could not open the database; using the JSON files in server/data/ instead.', err.message);
+    return null;
+  });
+  if (storage) console.log('Drivers, sessions and the lookup cache are stored in Postgres.');
+  const app = createApp({ storage });
   app.listen(PORT, () => {
     console.log(`Exroute Vegatha iBox Simulation API running at http://localhost:${PORT}`);
   });

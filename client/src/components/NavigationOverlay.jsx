@@ -2,6 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
+  Crown,
+  Ellipsis,
+  Hospital,
   MapPin,
   MessageCircle,
   Navigation,
@@ -16,8 +19,10 @@ import {
   X,
 } from 'lucide-react';
 import CompassNeedle from './CompassNeedle.jsx';
+import HospitalList from './HospitalList.jsx';
 import ManeuverIcon from './ManeuverIcon.jsx';
 import { playSirenBurst } from '../utils/sound.js';
+import { speedAdvisory } from '@shared/simulation.js';
 import {
   arrivalClock,
   formatDuration,
@@ -39,12 +44,12 @@ const REPORTS = [
   { id: 'flood', label: 'Waterlogging', message: 'Waterlogged road ahead — drive slowly' },
 ];
 
-// One-tap SOS reasons: a second tap after the SOS button, so a stray touch never sends one
+// One-tap SOS reasons: a second tap after the SOS button, so a stray touch never sends one.
+// These stop the car where it is. Medical is its own button (the car drives on, to a
+// hospital), and More holds the rest: VIP movement for now, more options later.
 const SOS_REASONS = [
   { id: 'accident', label: 'Accident', message: 'Accident — need help' },
   { id: 'breakdown', label: 'Breakdown', message: 'Vehicle breakdown — need help' },
-  { id: 'medical', label: 'Medical', message: 'Medical emergency — need help' },
-  { id: 'other', label: 'Other emergency', message: 'Emergency — need help' },
 ];
 
 const TRAFFIC_CLASS = { clear: 'green', moderate: 'amber', heavy: 'red' };
@@ -80,6 +85,13 @@ export default function NavigationOverlay({
   sosState = null,
   onSos,
   onSafe,
+  medical = null, // this car's medical emergency, when on
+  onStartMedical,
+  onGoToHospital,
+  onEndMedical,
+  vip = null, // this car's VIP movement, when on
+  onStartVip,
+  onEndVip,
   chatUnread = 0,
   onOpenV2V, // V2V panel over the drive: message other drivers without leaving navigation
   onPeekSignal, // (signal) show that signal and its surroundings on the map; the drive carries on
@@ -99,9 +111,10 @@ export default function NavigationOverlay({
   onFinish,
   onReport,
   gps = null, // real GPS mode: { fix, error, onRoute }
+  hospitalTrip = false, // a medical emergency driving to this hospital
 }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [panel, setPanel] = useState(null); // 'report' | 'signals' | 'sos'
+  const [panel, setPanel] = useState(null); // 'report' | 'signals' | 'sos' | 'more'
   const reportOpen = panel === 'report';
   const togglePanel = (name) => setPanel((open) => (open === name ? null : name));
   const sosOn = Boolean(sosState?.active);
@@ -126,6 +139,22 @@ export default function NavigationOverlay({
   const limit = vehicle?.safety?.effectiveLimitKmh;
   const overLimit = limit && speed > limit;
   const showSignal = signalAdvisory && nextSignal && nextSignal.aheadM < 2500;
+
+  // Hold-your-speed advisory: one speed that reaches the signals on green, kept from signal
+  // to signal; more than 5 km/h off it (and missing the green) says slow down or speed up
+  const holdKmhRef = useRef(null);
+  const advisory =
+    signalAdvisory && !arrived && !vehicle?.waitingAtSignal
+      ? speedAdvisory(vehicle?.signalAdvice?.greenBands, speed, holdKmhRef.current)
+      : null;
+  if (advisory) holdKmhRef.current = advisory.targetKmh;
+  const advisoryWarn = Boolean(showSignal && advisory && advisory.action !== 'keep');
+  const advisoryText = !advisory
+    ? null
+    : advisory.action === 'keep'
+      ? `Keep ${advisory.targetKmh} km/h — green on arrival`
+      : `${advisory.action === 'slow' ? 'Reduce' : 'Increase'} speed to ${advisory.targetKmh} km/h to reach the green signal`;
+  const signalAdviceText = advisoryText || vehicle?.signalAdvice?.speedAdvice;
 
   // ---------------- Voice prompts ----------------
   const mutedRef = useRef(muted);
@@ -186,7 +215,12 @@ export default function NavigationOverlay({
   useEffect(() => {
     if (!arrived || arrivedRef.current || !startedRef.current) return;
     arrivedRef.current = true;
-    say(`Destination reached${destination ? `: ${destination}` : ''}.`, { interrupt: true });
+    say(
+      hospitalTrip
+        ? `You have reached ${destination || 'the hospital'}. Medical emergency turned off.`
+        : `Destination reached${destination ? `: ${destination}` : ''}.`,
+      { interrupt: true }
+    );
   }, [arrived]);
 
   // Like Google Maps, navigation ends by itself a few seconds after arriving
@@ -203,11 +237,37 @@ export default function NavigationOverlay({
     if (nextSignal.aheadM > callM || spokenSignalsRef.current.has(nextSignal.junctionId)) return;
     spokenSignalsRef.current.add(nextSignal.junctionId);
     const colour = nextSignal.curColor;
-    const advice = vehicle?.signalAdvice?.speedAdvice;
-    say(
-      `Traffic signal in ${spokenDistance(nextSignal.aheadM)} is ${colour}, ${nextSignal.curRem} seconds.${advice ? ` ${speakable(advice)}.` : ''}`
-    );
+    const advice = signalAdviceText;
+    // Green wave: no colour countdown, just the speed that makes it green
+    const status = nextSignal.waveText ? '' : ` is ${colour}, ${nextSignal.curRem} seconds`;
+    say(`Traffic signal in ${spokenDistance(nextSignal.aheadM)}${status}.${advice ? ` ${speakable(advice)}.` : ''}`);
   }, [nextSignal?.junctionId, Math.round((nextSignal?.aheadM || 0) / 25)]);
+
+  // Green wave: say once per signal when easing off will turn it green on arrival
+  const spokenEaseRef = useRef(new Set());
+  const wave = vehicle?.signalAdvice?.greenWave;
+  useEffect(() => {
+    if (!signalAdvisory || !wave?.easing || arrived || advisoryWarn) return;
+    const key = vehicle.signalAdvice.junctionId;
+    if (spokenEaseRef.current.has(key)) return;
+    spokenEaseRef.current.add(key);
+    say(`Green wave. Ease to ${advisory?.targetKmh ?? wave.kmh} kilometres per hour and the next signal will be green.`);
+  }, [wave?.easing, vehicle?.signalAdvice?.junctionId]);
+
+  // Off the advised speed: say it and buzz when it starts or the advice changes (at most every 5 s)
+  const advisoryWarnRef = useRef({ key: '', at: 0 });
+  useEffect(() => {
+    if (!advisoryWarn) {
+      advisoryWarnRef.current.key = '';
+      return;
+    }
+    const key = `${advisory.action}:${advisory.targetKmh}`;
+    const last = advisoryWarnRef.current;
+    if (last.key === key || Date.now() - last.at < 5000) return;
+    advisoryWarnRef.current = { key, at: Date.now() };
+    navigator.vibrate?.([200, 100, 200]);
+    say(`${speakable(advisoryText)}.`, { interrupt: true });
+  }, [advisoryWarn, advisory?.action, advisory?.targetKmh]);
 
   // Speeding warning, at most every 30 s
   useEffect(() => {
@@ -240,6 +300,51 @@ export default function NavigationOverlay({
       setReportNote({ level: 'red', text: 'Could not send the SOS. Call 112.' });
     }
     setTimeout(() => setReportNote(null), 5000);
+  }
+
+  // Stays on the SOS sheet, which then lists the nearest hospitals to pick from
+  async function startMedical() {
+    playSirenBurst(muted);
+    setReportNote({ level: 'red', text: 'Turning on medical emergency…' });
+    try {
+      const res = await onStartMedical();
+      const n = res?.reached ?? 0;
+      setReportNote({
+        level: 'red',
+        text:
+          res?.ok === false
+            ? res.message || 'Medical emergency not turned on.'
+            : `Medical emergency on${n ? ` — ${n} driver${n === 1 ? '' : 's'} within 30 km alerted` : ''}. Pick a hospital.`,
+      });
+    } catch {
+      setReportNote({ level: 'red', text: 'Medical emergency needs internet. Call 108.' });
+    }
+    setTimeout(() => setReportNote(null), 5000);
+  }
+
+  async function startVip() {
+    setPanel(null);
+    setReportNote({ level: 'amber', text: 'Turning on VIP movement…' });
+    try {
+      const res = await onStartVip();
+      const n = res?.reached ?? 0;
+      setReportNote({
+        level: 'amber',
+        text:
+          res?.ok === false
+            ? res.message || 'VIP movement not turned on.'
+            : `VIP movement on${n ? ` — ${n} driver${n === 1 ? '' : 's'} within 30 km see you` : ''}.`,
+      });
+    } catch {
+      setReportNote({ level: 'red', text: 'VIP movement needs the internet.' });
+    }
+    setTimeout(() => setReportNote(null), 5000);
+  }
+
+  async function goToHospital(hospitalId) {
+    const res = await onGoToHospital(hospitalId);
+    if (res?.ok !== false) setPanel(null);
+    return res;
   }
 
   async function sendReport(r) {
@@ -301,15 +406,27 @@ export default function NavigationOverlay({
               <span className={`signal-lamp ${nextSignal.curColor}`} />
               <div style={{ minWidth: 0 }}>
                 <div className="nav-signal-title">
-                  Signal in {formatNavDistance(nextSignal.aheadM)} • {nextSignal.curRem}s
+                  Signal in {formatNavDistance(nextSignal.aheadM)} • {nextSignal.waveText || `${nextSignal.curRem}s`}
                 </div>
-                {vehicle?.signalAdvice?.speedAdvice && (
-                  <div className="nav-signal-advice">{vehicle.waitingAtSignal ? 'Stopped at red light' : vehicle.signalAdvice.speedAdvice}</div>
+                {signalAdviceText && !advisoryWarn && (
+                  <div className="nav-signal-advice">{vehicle.waitingAtSignal && !nextSignal.waveText ? 'Stopped at red light' : signalAdviceText}</div>
                 )}
               </div>
             </div>
           )}
         </div>
+        {advisoryWarn && (
+          <div className={`nav-glosa ${advisory.action}`} role="alert">
+            <span className="nav-glosa-kmh">
+              <strong>{advisory.targetKmh}</strong>
+              <small>km/h</small>
+            </span>
+            <div className="nav-glosa-text">
+              <strong>{advisory.action === 'slow' ? 'Reduce speed' : 'Increase speed'} to {advisory.targetKmh} km/h</strong>
+              <span>to reach the green signal • you&apos;re at {speed} km/h</span>
+            </div>
+          </div>
+        )}
         {gps && (
           <div className={`nav-gps ${gps.error ? 'warn' : gps.fix && !gps.onRoute ? 'warn' : 'ok'}`}>
             {gps.error
@@ -370,10 +487,10 @@ export default function NavigationOverlay({
         </button>
         <button
           type="button"
-          className={`nav-fab sos${sosOn ? ' on' : ''}`}
+          className={`nav-fab sos${sosOn || medical ? ' on' : ''}`}
           onClick={() => togglePanel('sos')}
-          aria-label={sosOn ? 'SOS is on' : 'Send SOS'}
-          title={sosOn ? 'SOS is on' : 'Send SOS from here'}
+          aria-label={sosOn ? 'SOS is on' : medical ? 'Medical emergency is on' : 'Send SOS'}
+          title={sosOn ? 'SOS is on' : medical ? 'Medical emergency is on' : 'Send SOS from here'}
         >
           <Siren size={20} />
           <span className="nav-fab-label">SOS</span>
@@ -421,11 +538,12 @@ export default function NavigationOverlay({
                   <div style={{ minWidth: 0 }}>
                     <div className="nav-signal-name">{s.name}</div>
                     <div className="muted">
-                      {formatNavDistance(s.aheadM)} ahead • {COLOR_WORD[s.curColor] || s.curColor} {s.curRem}s
+                      {formatNavDistance(s.aheadM)} ahead •{' '}
+                      {s.waveKmh ? `hold ${s.waveKmh} km/h for green` : s.waveText || `${COLOR_WORD[s.curColor] || s.curColor} ${s.curRem}s`}
                     </div>
-                    {i === 0 && vehicle?.signalAdvice?.speedAdvice && (
+                    {i === 0 && signalAdviceText && (
                       <div className="nav-signal-advice">
-                        {vehicle.waitingAtSignal ? 'Stopped at red light' : vehicle.signalAdvice.speedAdvice}
+                        {vehicle.waitingAtSignal && !nextSignal.waveText ? 'Stopped at red light' : signalAdviceText}
                       </div>
                     )}
                   </div>
@@ -439,7 +557,28 @@ export default function NavigationOverlay({
 
       {panel === 'sos' && !arrived && (
         <div className="nav-report nav-sos">
-          {sosOn ? (
+          {medical ? (
+            <>
+              <div className="nav-report-title">
+                {medical.hospital ? `Medical emergency — to ${medical.hospital.name}` : 'Medical emergency — pick a hospital'}
+              </div>
+              <div className="muted" style={{ marginBottom: 10 }}>
+                Drivers within 30 km see your car and make way. Signals turn green.
+              </div>
+              <HospitalList medical={medical} onGo={goToHospital} compact />
+              <button
+                type="button"
+                className="btn btn-success"
+                style={{ width: '100%', marginTop: 10 }}
+                onClick={() => {
+                  setPanel(null);
+                  onEndMedical();
+                }}
+              >
+                Turn off medical emergency
+              </button>
+            </>
+          ) : sosOn ? (
             <>
               <div className="nav-report-title">Your SOS is on</div>
               <div className="muted" style={{ marginBottom: 10 }}>
@@ -464,7 +603,8 @@ export default function NavigationOverlay({
             <>
               <div className="nav-report-title">Send SOS from here?</div>
               <div className="muted" style={{ marginBottom: 10 }}>
-                Your location is pinned on the map and drivers nearby are alerted.
+                Accident or breakdown: the car stops here and drivers nearby are alerted. Medical: drive the
+                patient to the nearest hospital while others make way.
               </div>
               <div className="nav-report-grid">
                 {SOS_REASONS.map((r) => (
@@ -473,9 +613,56 @@ export default function NavigationOverlay({
                     {r.label}
                   </button>
                 ))}
+                {onStartMedical && (
+                  <button type="button" className="nav-report-btn sos medical" onClick={startMedical}>
+                    <Hospital size={18} />
+                    Medical
+                  </button>
+                )}
+                <button type="button" className="nav-report-btn more" onClick={() => setPanel('more')}>
+                  <Ellipsis size={18} />
+                  More
+                </button>
               </div>
             </>
           )}
+        </div>
+      )}
+
+      {panel === 'more' && !arrived && (
+        <div className="nav-report nav-sos">
+          <div className="nav-report-title">More</div>
+          {vip ? (
+            <>
+              <div className="muted" style={{ marginBottom: 10 }}>
+                VIP movement is on since {vip.startedAt}: drivers within 30 km see your car as a purple dot.
+              </div>
+              <button
+                type="button"
+                className="btn btn-success"
+                style={{ width: '100%' }}
+                onClick={() => {
+                  setPanel(null);
+                  onEndVip?.();
+                }}
+              >
+                Turn off VIP movement
+              </button>
+            </>
+          ) : (
+            <div className="nav-report-grid">
+              <button type="button" className="nav-report-btn vip" onClick={startVip}>
+                <Crown size={18} />
+                VIP
+              </button>
+            </div>
+          )}
+          <div className="muted" style={{ marginTop: 10, fontSize: 12.5 }}>
+            More options are coming soon.
+          </div>
+          <button type="button" className="btn btn-sm" style={{ marginTop: 8 }} onClick={() => setPanel('sos')}>
+            Back to SOS
+          </button>
         </div>
       )}
       {reportNote && <div className={`nav-toast ${reportNote.level}`}>{reportNote.text}</div>}
@@ -509,13 +696,14 @@ export default function NavigationOverlay({
       )}
 
       {arrived ? (
-        <div className="nav-bottom nav-arrived">
+        <div className={`nav-bottom nav-arrived${hospitalTrip ? ' hospital' : ''}`}>
           <div className="nav-arrived-flag">
-            <ManeuverIcon kind="arrive" size={34} />
+            {hospitalTrip ? <Hospital size={30} /> : <ManeuverIcon kind="arrive" size={34} />}
           </div>
           <div className="nav-arrived-text">
-            <div className="nav-arrived-title">Destination reached</div>
+            <div className="nav-arrived-title">{hospitalTrip ? 'Reached the hospital' : 'Destination reached'}</div>
             {destination && <div className="nav-arrived-place">{destination}</div>}
+            {hospitalTrip && <div className="nav-arrived-note">Medical emergency turned off • drivers nearby told</div>}
           </div>
           <button type="button" className="btn-teal" onClick={onFinish}>
             Done
