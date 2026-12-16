@@ -1,0 +1,7 @@
+# Never upload secrets or server data; the frontend build doesn't need them
+.env
+.env.*
+server/data/
+node_modules/
+client/node_modules/
+client/dist/
