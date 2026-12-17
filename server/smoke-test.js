@@ -353,11 +353,11 @@ const server = app.listen(0, async () => {
 
     // The seeded demo account still works for presentations
     const demoLogin = await post('/api/auth/login', {
-      licenceNo: 'KA01-2021-0098412',
+      licenceNo: 'KL01-2021-0098412',
       password: 'demo1234',
     }).then((r) => r.json());
     assert.equal(demoLogin.ok, true);
-    assert.equal(demoLogin.user.name, 'Aarav Rao');
+    assert.equal(demoLogin.user.name, 'Mukesh M');
 
     const verifiedRes = await fetch(`${base}/api/auth/verify`, {
       method: 'POST',
@@ -516,7 +516,7 @@ const server = app.listen(0, async () => {
       await asCarFn('/api/auth/verify', { method: 'otp', code: '1234' });
     };
     assert.equal((await carB('/api/chat', { text: 'Hello' })).status, 401); // not signed in
-    await signIn(carB, 'KA01-2021-0098412', 'demo1234');
+    await signIn(carB, 'KL01-2021-0098412', 'demo1234');
     await signIn(carD, 'TN38-2022-0041205', 'secret12');
     const patchSpeed = (car, speedKmh) =>
       fetch(`${base}/api/vehicle/telemetry`, {
@@ -559,7 +559,7 @@ const server = app.listen(0, async () => {
     await carA('/api/chat/' + posted.message.id + '/report', {});
     const modView = await admin('/api/admin/chat');
     assert.equal(modView.messages.find((m) => m.id === posted.message.id).reports, 1);
-    await admin('/api/admin/chat/block', { licenceKey: 'KA0120210098412' });
+    await admin('/api/admin/chat/block', { licenceKey: 'KL0120210098412' });
     assert.equal((await nearChat('smoke-car-d', [10.95, 76.85])).messages.some((m) => m.id === posted.message.id), false);
     await patchSpeed('smoke-car-b', 0);
     await new Promise((resolve) => setTimeout(resolve, 10));

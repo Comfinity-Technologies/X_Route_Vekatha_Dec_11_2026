@@ -19,7 +19,7 @@ import { DEMO_PASSWORD } from '@shared/auth.js';
 import { photoFileToDataUrl } from '../utils/photo.js';
 import Avatar from './Avatar.jsx';
 
-const DEMO_LICENCE = 'KA01-2021-0098412';
+const DEMO_LICENCE = 'KL01-2021-0098412';
 
 function FieldHint({ ok, children }) {
   return (

@@ -111,7 +111,7 @@ export const INITIAL_FLEET = [
     callsign: 'Vegatha Primary',
     plate: 'KA-01-VG-1001',
     vehicleType: 'car',
-    driverName: 'Aarav Rao',
+    driverName: 'Mukesh M',
     isPrimary: true,
     // Parked at the start: no trip until the driver plans one and taps Start
     progress: 0,
@@ -282,12 +282,12 @@ export const EMERGENCY_SERVICES = [
 
 export const INITIAL_DEMO_USER = {
   id: 'USR-101',
-  name: 'Aarav Rao',
-  email: 'aarav.rao@vegatha.demo',
+  name: 'Mukesh M',
+  email: 'mukesh.m@vegatha.demo',
   phone: '+91 98450 11223',
   vehicleType: 'car',
   vehiclePlate: 'KA-01-VG-1001',
-  licenceNo: 'KA01-2021-0098412',
+  licenceNo: 'KL01-2021-0098412',
   emergencyContactName: 'Priya Rao',
   emergencyContactPhone: '+91 98450 99887',
   authenticated: false,

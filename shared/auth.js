@@ -81,7 +81,7 @@ function hashPassword(password, salt) {
   return sha256Hex(`${salt}:${password}`);
 }
 
-/** Licence numbers compare on letters and digits only, so "KA01-2021-…" equals "KA0120210…". */
+/** Licence numbers compare on letters and digits only, so "KL01-2021-…" equals "KL0120210…". */
 export function licenceKey(licenceNo) {
   return String(licenceNo || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 }

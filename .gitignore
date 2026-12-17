@@ -5,3 +5,6 @@ client/dist/
 .env.*
 .DS_Store
 server/data/
+
+.vercel
+.env*

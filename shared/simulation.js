@@ -20,7 +20,7 @@ export function clamp(val, min, max) {
 
 /**
  * Validates simulated Driving Licence format so only licensed drivers can proceed.
- * Accepts standard formats like KA01-2021-0098412 or TN3820220041205 (>= 8 chars, letters + digits).
+ * Accepts standard formats like KL01-2021-0098412 or TN3820220041205 (>= 8 chars, letters + digits).
  */
 export function validateLicenceNo(licenceNo) {
   const raw = String(licenceNo || '').trim().toUpperCase();
@@ -31,7 +31,7 @@ export function validateLicenceNo(licenceNo) {
     return {
       valid: false,
       normalized: raw,
-      reason: 'Enter a valid Driving Licence number (e.g. TN38-2022-0041205 or KA01-2021-0098412).',
+      reason: 'Enter a valid Driving Licence number (e.g. TN38-2022-0041205 or KL01-2021-0098412).',
     };
   }
   return {

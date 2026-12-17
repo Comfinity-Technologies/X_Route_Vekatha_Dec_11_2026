@@ -15,7 +15,7 @@ function ago(sec) {
   return `${Math.floor(sec / 3600)} hr ago`;
 }
 
-// "Aarav Rao (KA-01-VG-1001)" → "Aarav Rao"
+// "Mukesh M (KA-01-VG-1001)" → "Mukesh M"
 function nameOnly(from) {
   return String(from || 'Driver').replace(/\s*\(.*\)\s*$/, '');
 }
